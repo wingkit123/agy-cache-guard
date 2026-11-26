@@ -35,7 +35,7 @@ function runUnitTests() {
   });
   assert.deepEqual(res.output, {});
 
-  // 2. Idle >= 55s with >= 30k tokens -> TTL alert with zero model token pollution
+  // 2. Idle >= 55s with >= 30k tokens -> TTL alert via plain systemMessage (no metadata map)
   state.conversations.c1.lastTurnEndAtMs = base;
   res = evaluatePreInvocation({
     payload: { conversationId: 'c1', invocationNum: 1 },
@@ -44,8 +44,8 @@ function runUnitTests() {
     config: DEFAULT_CONFIG,
     nowMs: base + 60_000,
   });
-  assert.equal(res.output.injectSteps[0].systemMessage.systemMessage, '');
-  assert.match(res.output.injectSteps[0].systemMessage.metadata.user_markdown, /Cache TTL/);
+  assert.equal(res.output.injectSteps[0].systemMessage.metadata, undefined);
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /Cache TTL/);
 
   // 3. Tool-loop invocationNum > 1 below 150k -> suppressed (no mid-turn spam)
   res = evaluatePreInvocation({
@@ -65,10 +65,10 @@ function runUnitTests() {
     config: DEFAULT_CONFIG,
     nowMs: base + 125_000,
   });
-  const md = res.output.injectSteps[0].systemMessage.metadata.user_markdown;
-  assert.match(md, /125\.0k/);
-  assert.match(md, /20%/);
-  assert.match(md, /TTFT 22\.0s/);
+  const msg = res.output.injectSteps[0].systemMessage.systemMessage;
+  assert.match(msg, /125\.0k/);
+  assert.match(msg, /20%/);
+  assert.match(msg, /TTFT 22\.0s/);
 
   // 5. Next turn at 130k + 25% cache hit -> deduplicated (context tier unchanged, cache drop on cooldown)
   res = evaluatePreInvocation({
@@ -88,7 +88,7 @@ function runUnitTests() {
     config: DEFAULT_CONFIG,
     nowMs: base + 135_000,
   });
-  assert.match(res.output.injectSteps[0].systemMessage.metadata.user_markdown, /155\.0k/);
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /155\.0k/);
 }
 
 function runCliTests() {
@@ -130,7 +130,7 @@ function runCliTests() {
     const preRes = execHook('PreInvocation', JSON.stringify({ conversationId: 'sub1', invocationNum: 1 }));
     assert.equal(preRes.status, 0);
     const parsed = JSON.parse(preRes.stdout);
-    assert.match(parsed.injectSteps[0].systemMessage.metadata.user_markdown, /130\.0k/);
+    assert.match(parsed.injectSteps[0].systemMessage.systemMessage, /130\.0k/);
 
     // Fail-open on malformed stdin
     const badRes = execHook('PreInvocation', '{invalid-json');

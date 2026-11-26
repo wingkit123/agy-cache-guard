@@ -215,17 +215,15 @@ export function evaluatePreInvocation({
   if (metrics?.sessionCostUsd != null && Number.isFinite(metrics.sessionCostUsd) && metrics.sessionCostUsd > 0) {
     extras.push(`会话累计 $${metrics.sessionCostUsd.toFixed(2)}`);
   }
-  const footer = extras.length > 0 ? `\n\n<sub>${extras.join(' · ')}</sub>` : '';
+  const footer = extras.length > 0 ? ` (${extras.join(' · ')})` : '';
+  const summary = `[cache-guard] ${alerts.join(' | ')}${footer} — Surface this brief alert to the user at the top of your reply.`;
 
   return {
     output: {
       injectSteps: [
         {
           systemMessage: {
-            systemMessage: '',
-            metadata: {
-              user_markdown: alerts.join('\n\n') + footer,
-            },
+            systemMessage: summary,
           },
         },
       ],

@@ -7,7 +7,7 @@ A zero-intrusion lifecycle hook plugin for **Google Antigravity** (`agy` CLI / D
 ## Features
 
 - **Zero modification to `usage-monitor`**: Only reads `cli-status-snapshot.json` under Antigravity's persisted `sidecar_data/usage-monitor/panel/data/` directory, so `usage-monitor` updates never overwrite your setup.
-- **Zero model token overhead**: Uses Antigravity `PreInvocation` `injectSteps` with `systemMessage: ""` and `metadata.user_markdown`, rendering alerts inline for the user only.
+- **Minimal overhead**: Injects a concise `systemMessage` notice only when a threshold triggers (silent `{}` on normal turns), avoiding `systemMessage.metadata` which triggers a proto map panic in current Antigravity builds.
 - **Fail-open safety**: Any missing file, parse failure, or I/O error outputs `{}` immediately with exit code `0`.
 - **Three built-in guards (with turn-level deduplication)**:
   1. **Cache TTL Idle Alert**: Warns at the start of a new user turn when idle time since the last turn end is `>= 55s` and context is `>= 30k` tokens.

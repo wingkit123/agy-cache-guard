@@ -7,7 +7,7 @@
 ## 核心特性
 
 - **对 `usage-monitor` 零侵入**：仅只读读取 `sidecar_data/usage-monitor/panel/data/cli-status-snapshot.json`，`usage-monitor` 自动更新不会覆盖任何配置或代码。
-- **对模型零 Token 消耗**：通过 Antigravity `PreInvocation` 的 `injectSteps`（`systemMessage: ""` + `metadata.user_markdown`）仅向用户内联展示提醒，模型不可见。
+- **极低开销与稳定注入**：仅在命中阈值时注入一条简短的 `systemMessage` 提示（正常轮次静默返回 `{}`），规避当前 Antigravity 版本中 `systemMessage.metadata` map 字段触发的宿主 Panic。
 - **Fail-open 安全兜底**：任何文件缺失、JSON 损坏或 I/O 异常都会立即返回 `{}`（退出码 `0`），绝不阻塞正常对话。
 - **三项内置提醒与防刷屏控制**：
   1. **Cache TTL 空闲提示**：当上下文 `>= 30k` 且距离上一轮结束间隔 `>= 55 秒` 时，在下一轮用户新消息开始时提示缓存可能已冷。
