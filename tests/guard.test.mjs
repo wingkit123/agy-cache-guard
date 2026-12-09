@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +19,14 @@ const DEFAULT_CONFIG = {
   cacheHitLowPct: 30,
   cacheDropMinTokens: 30_000,
   cacheDropCooldownTurns: 2,
+  modelLockHintEnabled: true,
+  modelLockMinTokens: 50_000,
+  coldCompactBlockEnabled: true,
+  coldCompactBlockPct: 25,
+  cacheDropBlockEnabled: true,
+  cacheDropBlockMinTokens: 150_000,
+  dangerContextBlockEnabled: true,
+  blockOverrideWindowSec: 60,
 };
 
 function runUnitTests() {
@@ -89,6 +97,147 @@ function runUnitTests() {
     nowMs: base + 135_000,
   });
   assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /155\.0k/);
+
+  // 7. Mid-context model-lock hint fires once at >= 50k and does not repeat
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'c2', invocationNum: 1 },
+    state,
+    metrics: { promptTokens: 52_000, usedPct: 12, cacheHitPct: 92, ttftSec: 4, sessionCostUsd: 0.3 },
+    config: DEFAULT_CONFIG,
+    nowMs: base + 200_000,
+  });
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /中长对话锁模提示/);
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /Hydrogen/);
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /Neon/);
+
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'c2', invocationNum: 1 },
+    state,
+    metrics: { promptTokens: 65_000, usedPct: 15, cacheHitPct: 94, ttftSec: 4, sessionCostUsd: 0.35 },
+    config: DEFAULT_CONFIG,
+    nowMs: base + 210_000,
+  });
+  assert.deepEqual(res.output, {});
+
+  // 8. Model-lock hint can be disabled via config
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'c3', invocationNum: 1 },
+    state,
+    metrics: { promptTokens: 60_000, usedPct: 15, cacheHitPct: 92, ttftSec: 4, sessionCostUsd: 0.3 },
+    config: { ...DEFAULT_CONFIG, modelLockHintEnabled: false },
+    nowMs: base + 220_000,
+  });
+  assert.deepEqual(res.output, {});
+
+  // 9. Cold TTL + high context % triggers one-shot terminate guard, and immediate resend passes cleanly
+  state.conversations.c4 = {
+    turnCount: 3,
+    lastSeenAtMs: base,
+    lastTurnEndAtMs: base,
+    lastActiveAtMs: base,
+    lastContextWarnTier: 0,
+    lastCacheDropTurn: -999,
+    modelLockWarned: true,
+  };
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'c4', invocationNum: 1 },
+    state,
+    metrics: { promptTokens: 260_000, usedPct: 26, cacheHitPct: 95, ttftSec: 4, sessionCostUsd: 0.9 },
+    config: DEFAULT_CONFIG,
+    nowMs: base + 65_000,
+  });
+  assert.equal(res.output.terminationBehavior, 'terminate');
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /26\.0%/);
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /防手滑拦截/);
+
+  // Immediate retry proceeds (not deadlocked) and includes proactive CreateConversation handoff prompt
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'c4', invocationNum: 1 },
+    state,
+    metrics: { promptTokens: 260_000, usedPct: 26, cacheHitPct: 95, ttftSec: 4, sessionCostUsd: 0.9 },
+    config: DEFAULT_CONFIG,
+    nowMs: base + 70_000,
+  });
+  assert.equal(res.output.terminationBehavior, undefined);
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /CreateConversation/);
+
+  // 10. Cold-cache block can be disabled via config (falls back to normal TTL warning, no cold "好" handoff)
+  state.conversations.c5 = {
+    turnCount: 2,
+    lastSeenAtMs: base,
+    lastTurnEndAtMs: base,
+    lastActiveAtMs: base,
+    lastContextWarnTier: 2,
+    lastBlockedTier: 2,
+    lastCacheDropTurn: -999,
+    modelLockWarned: true,
+  };
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'c5', invocationNum: 1 },
+    state,
+    metrics: { promptTokens: 260_000, usedPct: 26, cacheHitPct: 95, ttftSec: 4, sessionCostUsd: 0.9 },
+    config: { ...DEFAULT_CONFIG, coldCompactBlockEnabled: false, dangerContextBlockEnabled: false },
+    nowMs: base + 65_000,
+  });
+  assert.equal(res.output.terminationBehavior, undefined);
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /26\.0%/);
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /Cache TTL/);
+
+  // 11. High context (277.7k) + 0% cache hit -> pre-emptive low-hit terminate (zero model tokens)
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'c6', invocationNum: 1, lastUserInput: '继续帮我分析一下' },
+    state,
+    metrics: { promptTokens: 277_700, usedPct: 54.3, cacheHitPct: 0, ttftSec: 12, sessionCostUsd: 6.02 },
+    config: { ...DEFAULT_CONFIG, contextWarnTokens: 250_000, contextDangerTokens: 350_000 },
+    nowMs: base + 300_000,
+  });
+  assert.equal(res.output.terminationBehavior, 'terminate');
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /低命中拦截/);
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /0%/);
+
+  // Resend within 60s override window -> passes, deduplicates model-lock, and does NOT suggest extra "好" turn
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'c6', invocationNum: 1, lastUserInput: '继续帮我分析一下' },
+    state,
+    metrics: { promptTokens: 277_700, usedPct: 54.3, cacheHitPct: 0, ttftSec: 12, sessionCostUsd: 6.02 },
+    config: { ...DEFAULT_CONFIG, contextWarnTokens: 250_000, contextDangerTokens: 350_000 },
+    nowMs: base + 320_000,
+  });
+  assert.equal(res.output.terminationBehavior, undefined);
+  const c6Msg = res.output.injectSteps[0].systemMessage.systemMessage;
+  assert.doesNotMatch(c6Msg, /ConversationService\/CreateConversation/);
+  assert.match(c6Msg, /do NOT ask the user to reply "好"/);
+
+  // 12. Danger-tier context triggers pre-emptive gate, but /compact or handoff input bypasses cleanly
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'c7', invocationNum: 1, lastUserInput: '帮我加个新功能' },
+    state,
+    metrics: { promptTokens: 360_000, usedPct: 76, cacheHitPct: 90, ttftSec: 6, sessionCostUsd: 2.1 },
+    config: { ...DEFAULT_CONFIG, contextWarnTokens: 250_000, contextDangerTokens: 350_000 },
+    nowMs: base + 400_000,
+  });
+  assert.equal(res.output.terminationBehavior, 'terminate');
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /高水位拦截/);
+
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'c8', invocationNum: 1, lastUserInput: '/compact' },
+    state,
+    metrics: { promptTokens: 360_000, usedPct: 76, cacheHitPct: 90, ttftSec: 6, sessionCostUsd: 2.1 },
+    config: { ...DEFAULT_CONFIG, contextWarnTokens: 250_000, contextDangerTokens: 350_000 },
+    nowMs: base + 410_000,
+  });
+  assert.equal(res.output.terminationBehavior, undefined);
+
+  // 13. Same-turn cache-drop + model-lock deduplicates Hydrogen/Neon recommendation
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'c9', invocationNum: 1, lastUserInput: '普通问题' },
+    state,
+    metrics: { promptTokens: 80_000, usedPct: 16, cacheHitPct: 10, ttftSec: 6, sessionCostUsd: 0.4 },
+    config: DEFAULT_CONFIG,
+    nowMs: base + 420_000,
+  });
+  const c9Msg = res.output.injectSteps[0].systemMessage.systemMessage;
+  assert.equal((c9Msg.match(/Hydrogen/g) || []).length, 1);
 }
 
 function runCliTests() {
@@ -130,7 +279,9 @@ function runCliTests() {
     const preRes = execHook('PreInvocation', JSON.stringify({ conversationId: 'sub1', invocationNum: 1 }));
     assert.equal(preRes.status, 0);
     const parsed = JSON.parse(preRes.stdout);
-    assert.match(parsed.injectSteps[0].systemMessage.systemMessage, /130\.0k/);
+    // 65% >= contextWarnPct (60%) + 22% cache hit -> pre-emptive low-hit intercept
+    assert.equal(parsed.terminationBehavior, 'terminate');
+    assert.match(parsed.injectSteps[0].errorMessage.userMessage, /130\.0k/);
 
     // Fail-open on malformed stdin
     const badRes = execHook('PreInvocation', '{invalid-json');
@@ -143,4 +294,69 @@ function runCliTests() {
 
 runUnitTests();
 runCliTests();
+
+async function runReminderTests() {
+  const dir = mkdtempSync(join(tmpdir(), 'cache-guard-rem-'));
+  try {
+    const snapPath = join(dir, 'cli-status-snapshot.json');
+    const notifyLog = join(dir, 'notify.jsonl');
+    writeFileSync(
+      join(dir, 'config.json'),
+      JSON.stringify({
+        reminderEnabled: true,
+        reminderPreWarnSec: 0.15,
+        reminderExpireSec: 0.35,
+        reminderMinContextTokens: 80_000,
+      })
+    );
+    writeFileSync(
+      snapPath,
+      JSON.stringify({
+        updatedAtMs: Date.now(),
+        activeConversation: {
+          cascadeId: 'rem1',
+          latestPromptTokens: 120_000,
+          usedPct: 24,
+          latestCacheHitPct: 95,
+          latestTtftSec: 3,
+          sessionCostUsd: 0.2,
+        },
+      })
+    );
+
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dir,
+      USAGE_MONITOR_SNAPSHOT_PATH: snapPath,
+      CACHE_GUARD_TEST_NOTIFY_LOG: notifyLog,
+    };
+    const execHook = (eventName, inputText) =>
+      spawnSync('node', [resolve(ROOT_DIR, 'scripts', 'guard.mjs'), eventName], {
+        cwd: ROOT_DIR,
+        env,
+        input: inputText,
+        encoding: 'utf8',
+      });
+
+    // Case 1: Stop -> both pre-warn and expire notifications fire
+    assert.equal(execHook('Stop', JSON.stringify({ conversationId: 'rem1' })).status, 0);
+    await new Promise((r) => setTimeout(r, 700));
+    assert.equal(existsSync(notifyLog), true);
+    const lines = readFileSync(notifyLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(lines.length, 2);
+    assert.match(lines[0].title, /即将过期/);
+    assert.match(lines[1].title, /已过期/);
+
+    // Case 2: Stop followed immediately by PreInvocation -> cancelled, zero new notifications
+    assert.equal(execHook('Stop', JSON.stringify({ conversationId: 'rem1' })).status, 0);
+    assert.equal(execHook('PreInvocation', JSON.stringify({ conversationId: 'rem1', invocationNum: 1 })).status, 0);
+    await new Promise((r) => setTimeout(r, 600));
+    const linesAfter = readFileSync(notifyLog, 'utf8').trim().split('\n');
+    assert.equal(linesAfter.length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+await runReminderTests();
 console.log('cache-guard tests passed.');
