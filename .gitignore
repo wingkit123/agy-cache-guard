@@ -4,3 +4,4 @@ Thumbs.db
 .data/
 state.json
 node_modules/
+docs/conversation-history.md

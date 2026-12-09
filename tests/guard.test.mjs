@@ -4,7 +4,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { evaluatePreInvocation } from '../scripts/guard.mjs';
+import { evaluatePreInvocation, inferContextLimit, resolveAdaptiveThresholds } from '../scripts/guard.mjs';
+import { buildHandoffFromTranscript, renderHandoffMarkdown } from '../scripts/handoff.mjs';
 
 const ROOT_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -238,6 +239,43 @@ function runUnitTests() {
   });
   const c9Msg = res.output.injectSteps[0].systemMessage.systemMessage;
   assert.equal((c9Msg.match(/Hydrogen/g) || []).length, 1);
+
+  // 14. Window-adaptive thresholds (200k / 256k / 512k / 1M) + explicit override precedence
+  assert.equal(inferContextLimit({ promptTokens: 128_000, usedPct: 50 }), 256_000);
+  const t200 = resolveAdaptiveThresholds({ contextLimit: 200_000 }, { ...DEFAULT_CONFIG, adaptiveThresholds: true });
+  assert.equal(t200.contextWarnTokens, 120_000);
+  assert.equal(t200.contextDangerTokens, 150_000);
+
+  const t256 = resolveAdaptiveThresholds({ promptTokens: 64_000, usedPct: 25 }, { ...DEFAULT_CONFIG, adaptiveThresholds: true });
+  assert.equal(t256.contextWarnTokens, 150_000);
+  assert.equal(t256.contextDangerTokens, 190_000);
+
+  const t512 = resolveAdaptiveThresholds({ contextLimit: 512_000 }, { ...DEFAULT_CONFIG, adaptiveThresholds: true });
+  assert.equal(t512.contextWarnTokens, 180_000);
+  assert.equal(t512.contextDangerTokens, 250_000);
+
+  const t1m = resolveAdaptiveThresholds({ contextLimit: 1_000_000 }, { ...DEFAULT_CONFIG, adaptiveThresholds: true });
+  assert.equal(t1m.contextWarnTokens, 200_000);
+  assert.equal(t1m.contextDangerTokens, 300_000);
+
+  const tOverride = resolveAdaptiveThresholds(
+    { contextLimit: 512_000 },
+    { ...DEFAULT_CONFIG, contextWarnTokens: 160_000, adaptiveThresholds: true },
+    new Set(['contextWarnTokens'])
+  );
+  assert.equal(tOverride.contextWarnTokens, 160_000);
+  assert.equal(tOverride.contextDangerTokens, 250_000);
+
+  // 15. Opt-in useUserMarkdown emits zero-token metadata.user_markdown when explicitly enabled
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'c10', invocationNum: 1 },
+    state,
+    metrics: { promptTokens: 55_000, usedPct: 21, cacheHitPct: 95, ttftSec: 4, sessionCostUsd: 0.25 },
+    config: { ...DEFAULT_CONFIG, useUserMarkdown: true },
+    nowMs: base + 430_000,
+  });
+  assert.equal(res.output.injectSteps[0].systemMessage.systemMessage, '');
+  assert.match(res.output.injectSteps[0].systemMessage.metadata.user_markdown, /中长对话锁模提示/);
 }
 
 function runCliTests() {
@@ -359,4 +397,55 @@ async function runReminderTests() {
 }
 
 await runReminderTests();
+
+function runHandoffTests() {
+  const dir = mkdtempSync(join(tmpdir(), 'cache-guard-handoff-'));
+  try {
+    const transcriptPath = join(dir, 'transcript.jsonl');
+    const outPath = join(dir, 'HANDOFF.md');
+    const sampleLines = [
+      JSON.stringify({
+        type: 'USER_INPUT',
+        created_at: '2026-12-09T12:00:00Z',
+        content: '<USER_REQUEST>\nRefactor cache-guard thresholds\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nignore\n</ADDITIONAL_METADATA>',
+      }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-09T12:00:10Z',
+        model: 'gemini-4-neon-medium',
+        input_tokens: 185000,
+        cache_read_tokens: 160000,
+        content: 'Completed adaptive thresholds and verified all unit tests pass.',
+      }),
+    ];
+    writeFileSync(transcriptPath, `${sampleLines.join('\n')}\n`, 'utf8');
+
+    const data = buildHandoffFromTranscript({
+      transcriptPath,
+      conversationId: 'conv-test-1',
+      maxTurns: 3,
+      maxReplyChars: 300,
+    });
+    assert.equal(data.model, 'gemini-4-neon-medium');
+    assert.equal(data.lastInputTokens, 185000);
+    assert.equal(data.firstUserRequest, 'Refactor cache-guard thresholds');
+    const md = renderHandoffMarkdown(data);
+    assert.match(md, /Session Handoff/);
+    assert.match(md, /conv-test-1/);
+    assert.match(md, /Completed adaptive thresholds/);
+
+    const cliRes = spawnSync(
+      'node',
+      [resolve(ROOT_DIR, 'scripts', 'handoff.mjs'), '--transcript', transcriptPath, '--conversation', 'conv-test-1', '--out', outPath],
+      { cwd: ROOT_DIR, encoding: 'utf8' }
+    );
+    assert.equal(cliRes.status, 0);
+    assert.equal(existsSync(outPath), true);
+    assert.match(readFileSync(outPath, 'utf8'), /Refactor cache-guard thresholds/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+runHandoffTests();
 console.log('cache-guard tests passed.');

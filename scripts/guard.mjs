@@ -23,6 +23,8 @@ const DEFAULTS = {
   cacheDropBlockMinTokens: 150_000,
   dangerContextBlockEnabled: true,
   blockOverrideWindowSec: 60,
+  adaptiveThresholds: true,
+  useUserMarkdown: false,
   reminderEnabled: false,
   reminderPreWarnSec: 210,
   reminderExpireSec: 240,
@@ -90,9 +92,11 @@ function loadActiveConversationMetrics(conversationId, transcriptPath, maxAgeMs,
     if (updatedAtMs > 0 && nowMs - updatedAtMs > maxAgeMs) continue;
     const active = snap.activeConversation;
     if (active && active.cascadeId === conversationId) {
+      const explicitLimit = Number(active.contextLimit ?? active.contextWindowTokens ?? 0);
       return {
         promptTokens: Number(active.latestPromptTokens ?? 0),
         usedPct: Number(active.usedPct ?? 0),
+        contextLimit: explicitLimit > 0 && Number.isFinite(explicitLimit) ? explicitLimit : null,
         cacheHitPct: active.latestCacheHitPct != null ? Number(active.latestCacheHitPct) : null,
         ttftSec: active.latestTtftSec != null ? Number(active.latestTtftSec) : null,
         sessionCostUsd: active.sessionCostUsd != null ? Number(active.sessionCostUsd) : null,
@@ -208,15 +212,78 @@ function buildBlockOutput(userMessage) {
   };
 }
 
+export function inferContextLimit(metrics) {
+  if (!metrics) return null;
+  const explicit = Number(metrics.contextLimit ?? metrics.contextWindowTokens ?? 0);
+  if (explicit > 0 && Number.isFinite(explicit)) return explicit;
+  const promptTokens = Number(metrics.promptTokens ?? 0);
+  const usedPct = Number(metrics.usedPct ?? 0);
+  if (promptTokens >= 5_000 && usedPct >= 2 && Number.isFinite(usedPct)) {
+    return Math.round(promptTokens / (usedPct / 100));
+  }
+  return null;
+}
+
+export function resolveAdaptiveThresholds(metrics, config, explicitKeys = new Set()) {
+  if (!config || config.adaptiveThresholds === false) return config;
+  const limit = inferContextLimit(metrics);
+  if (!limit) return config;
+
+  let tier;
+  if (limit <= 220_000) {
+    tier = {
+      contextWarnTokens: 120_000,
+      contextDangerTokens: 150_000,
+      contextRepeatStepTokens: 30_000,
+      cacheDropBlockMinTokens: 100_000,
+    };
+  } else if (limit <= 320_000) {
+    tier = {
+      contextWarnTokens: 150_000,
+      contextDangerTokens: 190_000,
+      contextRepeatStepTokens: 35_000,
+      cacheDropBlockMinTokens: 120_000,
+    };
+  } else if (limit <= 650_000) {
+    tier = {
+      contextWarnTokens: 180_000,
+      contextDangerTokens: 250_000,
+      contextRepeatStepTokens: 50_000,
+      cacheDropBlockMinTokens: 150_000,
+    };
+  } else {
+    tier = {
+      contextWarnTokens: 200_000,
+      contextDangerTokens: 300_000,
+      contextRepeatStepTokens: 60_000,
+      cacheDropBlockMinTokens: 160_000,
+    };
+  }
+
+  const resolved = { ...config };
+  for (const [k, v] of Object.entries(tier)) {
+    if (!explicitKeys.has(k)) {
+      resolved[k] = v;
+    }
+  }
+  return resolved;
+}
+
 export function evaluatePreInvocation({
   payload,
   state,
   metrics,
   config,
   nowMs,
+  explicitConfigKeys,
 }) {
   const conversationId = String(payload?.conversationId || '').trim();
   if (!conversationId) return { output: {}, stateChanged: false };
+
+  const effectiveConfig = explicitConfigKeys
+    ? resolveAdaptiveThresholds(metrics, config, explicitConfigKeys)
+    : config;
+  config = effectiveConfig;
 
   const invocationNum = Number(payload?.invocationNum ?? 1);
   const conv = state.conversations[conversationId] || {
@@ -295,7 +362,7 @@ export function evaluatePreInvocation({
       state.conversations[conversationId] = conv;
       return {
         output: buildBlockOutput(
-          `🛑 [cache-guard 防手滑拦截] 缓存已过期（空闲 ${formatDuration(idleSec)}）且当前上下文已达 **${usageLabel}**，直接发送将按原价冷重读全部上下文。\n建议先发送 \`/compact\` 或直接新开会话；若确实要强行继续，${overrideWindowSec} 秒内再发一次即可放行。`
+          `🛑 [cache-guard 防手滑拦截] 缓存已过期（空闲 ${formatDuration(idleSec)}）且当前上下文已达 **${usageLabel}**，直接发送将按原价冷重读全部上下文。\n建议先发送 \`/compact\` 或直接新开会话（可用 \`node scripts/handoff.mjs\` 零 Token 生成交接摘要）；若确实要强行继续，${overrideWindowSec} 秒内再发一次即可放行。`
         ),
         stateChanged: true,
       };
@@ -331,7 +398,7 @@ export function evaluatePreInvocation({
     state.conversations[conversationId] = conv;
     return {
       output: buildBlockOutput(
-        `🛑 [cache-guard 低命中拦截] 上下文已达 **${usageLabel}**，但上步缓存命中率跌至 **${cacheHitPct}%**（常见于切模型/切思考深度/主会话读图打穿缓存）。继续发送将按高价冷重读。\n建议直接新开会话（勿再让当前会话多跑一轮总结）或锁定单模型；若确实要继续，${overrideWindowSec} 秒内再发一次即可放行。`
+        `🛑 [cache-guard 低命中拦截] 上下文已达 **${usageLabel}**，但上步缓存命中率跌至 **${cacheHitPct}%**（常见于切模型/切思考深度/主会话读图打穿缓存）。继续发送将按高价冷重读。\n建议直接新开会话（可用 \`node scripts/handoff.mjs\` 零 Token 提取交接摘要，勿让主会话多跑一轮）或锁定单模型；若确实要继续，${overrideWindowSec} 秒内再发一次即可放行。`
       ),
       stateChanged: true,
     };
@@ -353,7 +420,7 @@ export function evaluatePreInvocation({
     state.conversations[conversationId] = conv;
     return {
       output: buildBlockOutput(
-        `🛑 [cache-guard 高水位拦截] 上下文已达危险线 **${usageLabel}**（警戒线 ${config.contextDangerPct}% / ${formatTokens(config.contextDangerTokens)}）。\n建议现在直接发送 \`/compact\` 或新开会话交接；若需在本轮继续，${overrideWindowSec} 秒内再发一次即可放行。`
+        `🛑 [cache-guard 高水位拦截] 上下文已达危险线 **${usageLabel}**（警戒线 ${config.contextDangerPct}% / ${formatTokens(config.contextDangerTokens)}）。\n建议现在直接发送 \`/compact\` 或新开会话交接（可用 \`node scripts/handoff.mjs\` 零 Token 提取交接摘要）；若需在本轮继续，${overrideWindowSec} 秒内再发一次即可放行。`
       ),
       stateChanged: true,
     };
@@ -449,6 +516,25 @@ export function evaluatePreInvocation({
   }
   const summary = `[cache-guard] ${alerts.join(' | ')}${footer} — Surface this brief alert to the user at the top of your reply.${handoffDirective}`;
 
+  if (config.useUserMarkdown === true) {
+    const userMarkdown = `**[cache-guard]** ${alerts.join(' | ')}${footer}`;
+    return {
+      output: {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: '',
+              metadata: {
+                user_markdown: userMarkdown,
+              },
+            },
+          },
+        ],
+      },
+      stateChanged: true,
+    };
+  }
+
   return {
     output: {
       injectSteps: [
@@ -478,6 +564,9 @@ function main() {
 
   const dataDir = resolvePluginDataDir();
   const userConfig = readJsonSafe(join(dataDir, 'config.json'));
+  const explicitConfigKeys = new Set(
+    userConfig && typeof userConfig === 'object' ? Object.keys(userConfig) : []
+  );
   const config = { ...DEFAULTS, ...(userConfig && typeof userConfig === 'object' ? userConfig : {}) };
 
   const statePath = join(dataDir, 'state.json');
@@ -579,6 +668,7 @@ function main() {
       metrics,
       config,
       nowMs,
+      explicitConfigKeys,
     });
     if (stateChanged) {
       writeJsonAtomic(statePath, state);

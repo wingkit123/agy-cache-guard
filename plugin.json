@@ -1,8 +1,8 @@
 {
   "name": "cache-guard",
   "displayName": "Cache & Context Guard",
-  "version": "1.0.0",
-  "description": "Zero-intrusion lifecycle hook plugin that reads usage-monitor telemetry to warn on Prompt Cache TTL idle gaps, 120k/150k context bloat, and cache-hit drops without touching usage-monitor files.",
+  "version": "1.2.0",
+  "description": "Zero-intrusion lifecycle hook plugin for Google Antigravity with pre-emptive cold-cache/high-context gates, window-adaptive thresholds, desktop TTL reminders, and a zero-token local handoff CLI.",
   "homepage": "https://github.com/wingkit123/agy-cache-guard",
   "repository": "https://github.com/wingkit123/agy-cache-guard",
   "logo": "assets/logo.svg",
