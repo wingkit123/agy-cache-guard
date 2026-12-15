@@ -24,6 +24,7 @@ const DEFAULT_CONFIG = {
   modelLockMinTokens: 50_000,
   coldCompactBlockEnabled: true,
   coldCompactBlockPct: 25,
+  coldCompactBlockIdleSec: 60,
   cacheDropBlockEnabled: true,
   cacheDropBlockMinTokens: 150_000,
   dangerContextBlockEnabled: true,
@@ -150,6 +151,8 @@ function runUnitTests() {
   assert.equal(res.output.terminationBehavior, 'terminate');
   assert.match(res.output.injectSteps[0].errorMessage.userMessage, /26\.0%/);
   assert.match(res.output.injectSteps[0].errorMessage.userMessage, /防手滑拦截/);
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /开新对话零 Token 交接/);
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /冷缓存下慎用 `\/compact`/);
 
   // Immediate retry proceeds (not deadlocked) and includes proactive CreateConversation handoff prompt
   res = evaluatePreInvocation({
@@ -184,6 +187,39 @@ function runUnitTests() {
   assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /26\.0%/);
   assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /Cache TTL/);
 
+  // 10b. Split idle thresholds: 40m idle warns softly without hard-blocking; 95m idle hard-blocks
+  state.conversations.c5b = {
+    turnCount: 2,
+    lastSeenAtMs: base,
+    lastTurnEndAtMs: base,
+    lastActiveAtMs: base,
+    lastContextWarnTier: 2,
+    lastBlockedTier: 2,
+    lastCacheDropTurn: -999,
+    modelLockWarned: true,
+  };
+  const splitConfig = { ...DEFAULT_CONFIG, ttlWarnSec: 1800, coldCompactBlockIdleSec: 5400 };
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'c5b', invocationNum: 1 },
+    state,
+    metrics: { promptTokens: 80_000, usedPct: 26, cacheHitPct: 95, ttftSec: 4, sessionCostUsd: 0.4 },
+    config: splitConfig,
+    nowMs: base + 2_400_000,
+  });
+  assert.equal(res.output.terminationBehavior, undefined);
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /Cache TTL/);
+
+  state.conversations.c5b.lastTurnEndAtMs = base;
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'c5b', invocationNum: 1 },
+    state,
+    metrics: { promptTokens: 80_000, usedPct: 26, cacheHitPct: 95, ttftSec: 4, sessionCostUsd: 0.4 },
+    config: splitConfig,
+    nowMs: base + 5_700_000,
+  });
+  assert.equal(res.output.terminationBehavior, 'terminate');
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /防手滑拦截/);
+
   // 11. High context (277.7k) + 0% cache hit -> pre-emptive low-hit terminate (zero model tokens)
   res = evaluatePreInvocation({
     payload: { conversationId: 'c6', invocationNum: 1, lastUserInput: '继续帮我分析一下' },
@@ -195,6 +231,7 @@ function runUnitTests() {
   assert.equal(res.output.terminationBehavior, 'terminate');
   assert.match(res.output.injectSteps[0].errorMessage.userMessage, /低命中拦截/);
   assert.match(res.output.injectSteps[0].errorMessage.userMessage, /0%/);
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /handoff\.mjs.*-c c6/);
 
   // Resend within 60s override window -> passes, deduplicates model-lock, and does NOT suggest extra "好" turn
   res = evaluatePreInvocation({
@@ -208,6 +245,8 @@ function runUnitTests() {
   const c6Msg = res.output.injectSteps[0].systemMessage.systemMessage;
   assert.doesNotMatch(c6Msg, /ConversationService\/CreateConversation/);
   assert.match(c6Msg, /do NOT ask the user to reply "好"/);
+  assert.match(c6Msg, /prefer opening a fresh session over \/compact/);
+  assert.match(c6Msg, /直接开新对话/);
 
   // 12. Danger-tier context triggers pre-emptive gate, but /compact or handoff input bypasses cleanly
   res = evaluatePreInvocation({
@@ -257,6 +296,50 @@ function runUnitTests() {
   const t1m = resolveAdaptiveThresholds({ contextLimit: 1_000_000 }, { ...DEFAULT_CONFIG, adaptiveThresholds: true });
   assert.equal(t1m.contextWarnTokens, 200_000);
   assert.equal(t1m.contextDangerTokens, 300_000);
+
+  // 14b. Ultra efficiency mode tightens window-adaptive thresholds and model-lock / tool-loop gates
+  const u256 = resolveAdaptiveThresholds(
+    { contextLimit: 256_000 },
+    { ...DEFAULT_CONFIG, efficiencyMode: 'ultra', adaptiveThresholds: true }
+  );
+  assert.equal(u256.contextWarnTokens, 80_000);
+  assert.equal(u256.contextDangerTokens, 120_000);
+  assert.equal(u256.contextWarnPct, 40);
+  assert.equal(u256.contextDangerPct, 60);
+  assert.equal(u256.modelLockMinTokens, 40_000);
+  assert.equal(u256.toolLoopWarnInvocations, 6);
+
+  // 14c. Tool-loop guard triggers on high invocationNum at high context and respects cooldown
+  state.conversations.cLoop = {
+    turnCount: 2,
+    lastSeenAtMs: base,
+    lastTurnEndAtMs: 0,
+    lastActiveAtMs: base,
+    lastContextWarnTier: 1,
+    lastBlockedTier: 0,
+    lastBlockedAtMs: 0,
+    lastCacheDropTurn: -999,
+    lastCacheDropBlockTurn: -999,
+    lastToolLoopWarnInvocation: 0,
+    modelLockWarned: true,
+  };
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'cLoop', invocationNum: 6 },
+    state,
+    metrics: { promptTokens: 85_000, usedPct: 33, cacheHitPct: 97, ttftSec: 4, sessionCostUsd: 0.3 },
+    config: { ...DEFAULT_CONFIG, efficiencyMode: 'ultra' },
+    nowMs: base + 10_000,
+  });
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /高频工具空转警告/);
+
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'cLoop', invocationNum: 7 },
+    state,
+    metrics: { promptTokens: 86_000, usedPct: 33.5, cacheHitPct: 97, ttftSec: 4, sessionCostUsd: 0.32 },
+    config: { ...DEFAULT_CONFIG, efficiencyMode: 'ultra' },
+    nowMs: base + 12_000,
+  });
+  assert.deepEqual(res.output, {});
 
   const tOverride = resolveAdaptiveThresholds(
     { contextLimit: 512_000 },
@@ -403,6 +486,10 @@ function runHandoffTests() {
   try {
     const transcriptPath = join(dir, 'transcript.jsonl');
     const outPath = join(dir, 'HANDOFF.md');
+    const olderLongReq = 'A'.repeat(450);
+    const latestLongReq = 'B'.repeat(900);
+    const olderLongReply = 'R'.repeat(450);
+    const latestLongReply = 'L'.repeat(1800);
     const sampleLines = [
       JSON.stringify({
         type: 'USER_INPUT',
@@ -410,12 +497,28 @@ function runHandoffTests() {
         content: '<USER_REQUEST>\nRefactor cache-guard thresholds\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nignore\n</ADDITIONAL_METADATA>',
       }),
       JSON.stringify({
+        type: 'USER_INPUT',
+        created_at: '2026-12-09T12:00:05Z',
+        content: `<USER_REQUEST>\n${olderLongReq}\n</USER_REQUEST>`,
+      }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-09T12:00:06Z',
+        model: 'gemini-4-neon-medium',
+        content: olderLongReply,
+      }),
+      JSON.stringify({
+        type: 'USER_INPUT',
+        created_at: '2026-12-09T12:00:08Z',
+        content: `<USER_REQUEST>\n${latestLongReq}\n</USER_REQUEST>`,
+      }),
+      JSON.stringify({
         type: 'PLANNER_RESPONSE',
         created_at: '2026-12-09T12:00:10Z',
         model: 'gemini-4-neon-medium',
         input_tokens: 185000,
         cache_read_tokens: 160000,
-        content: 'Completed adaptive thresholds and verified all unit tests pass.',
+        content: `Completed adaptive thresholds and verified all unit tests pass. ${latestLongReply}`,
       }),
     ];
     writeFileSync(transcriptPath, `${sampleLines.join('\n')}\n`, 'utf8');
@@ -429,6 +532,10 @@ function runHandoffTests() {
     assert.equal(data.model, 'gemini-4-neon-medium');
     assert.equal(data.lastInputTokens, 185000);
     assert.equal(data.firstUserRequest, 'Refactor cache-guard thresholds');
+    assert.match(data.recentUserTurns[1].text, /\.\.\. \[truncated\]$/);
+    assert.equal(data.recentUserTurns[2].text, latestLongReq);
+    assert.match(data.recentAssistantReplies[0].text, /\.\.\. \[truncated\]$/);
+    assert.equal(data.recentAssistantReplies[1].text.includes(latestLongReply), true);
     const md = renderHandoffMarkdown(data);
     assert.match(md, /Session Handoff/);
     assert.match(md, /conv-test-1/);

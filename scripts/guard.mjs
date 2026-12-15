@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const DEFAULTS = {
-  ttlWarnSec: 55,
+  ttlWarnSec: 1800,
   ttlMinContextTokens: 30_000,
   contextWarnTokens: 120_000,
   contextDangerTokens: 150_000,
@@ -19,15 +19,21 @@ const DEFAULTS = {
   modelLockMinTokens: 50_000,
   coldCompactBlockEnabled: true,
   coldCompactBlockPct: 25,
+  coldCompactBlockIdleSec: 5400,
   cacheDropBlockEnabled: true,
   cacheDropBlockMinTokens: 150_000,
   dangerContextBlockEnabled: true,
   blockOverrideWindowSec: 60,
   adaptiveThresholds: true,
+  efficiencyMode: 'balanced',
+  toolLoopGuardEnabled: true,
+  toolLoopWarnInvocations: 8,
+  toolLoopMinTokens: 80_000,
+  toolLoopCooldownInvocations: 4,
   useUserMarkdown: false,
   reminderEnabled: false,
-  reminderPreWarnSec: 210,
-  reminderExpireSec: 240,
+  reminderPreWarnSec: 3000,
+  reminderExpireSec: 3600,
   reminderMinContextTokens: 80_000,
   maxSnapshotAgeMs: 5 * 60_000,
   stateRetentionMs: 7 * 24 * 60 * 60_000,
@@ -212,6 +218,15 @@ function buildBlockOutput(userMessage) {
   };
 }
 
+/**
+ * Builds a copy-pasteable local terminal command for zero-token handoff extraction.
+ */
+function formatHandoffCommand(conversationId) {
+  const handoffScript = join(dirname(fileURLToPath(import.meta.url)), 'handoff.mjs');
+  const convFlag = conversationId ? ` -c ${conversationId}` : '';
+  return `node "${handoffScript}"${convFlag}`;
+}
+
 export function inferContextLimit(metrics) {
   if (!metrics) return null;
   const explicit = Number(metrics.contextLimit ?? metrics.contextWindowTokens ?? 0);
@@ -224,43 +239,96 @@ export function inferContextLimit(metrics) {
   return null;
 }
 
-export function resolveAdaptiveThresholds(metrics, config, explicitKeys = new Set()) {
-  if (!config || config.adaptiveThresholds === false) return config;
-  const limit = inferContextLimit(metrics);
-  if (!limit) return config;
+export function resolveEfficiencyPreset(config, explicitKeys = new Set()) {
+  if (!config || config.efficiencyMode !== 'ultra') return config;
+  const ultraDefaults = {
+    contextWarnTokens: 80_000,
+    contextDangerTokens: 120_000,
+    contextRepeatStepTokens: 25_000,
+    contextWarnPct: 40,
+    contextDangerPct: 60,
+    cacheDropBlockMinTokens: 70_000,
+    modelLockMinTokens: 40_000,
+    toolLoopWarnInvocations: 6,
+    toolLoopMinTokens: 50_000,
+    toolLoopCooldownInvocations: 4,
+  };
+  const resolved = { ...config };
+  for (const [k, v] of Object.entries(ultraDefaults)) {
+    if (!explicitKeys.has(k)) {
+      resolved[k] = v;
+    }
+  }
+  return resolved;
+}
 
+export function resolveAdaptiveThresholds(metrics, config, explicitKeys = new Set()) {
+  const baseConfig = resolveEfficiencyPreset(config, explicitKeys);
+  if (!baseConfig || baseConfig.adaptiveThresholds === false) return baseConfig;
+  const limit = inferContextLimit(metrics);
+  if (!limit) return baseConfig;
+
+  const isUltra = baseConfig.efficiencyMode === 'ultra';
   let tier;
   if (limit <= 220_000) {
-    tier = {
-      contextWarnTokens: 120_000,
-      contextDangerTokens: 150_000,
-      contextRepeatStepTokens: 30_000,
-      cacheDropBlockMinTokens: 100_000,
-    };
+    tier = isUltra
+      ? {
+          contextWarnTokens: 75_000,
+          contextDangerTokens: 110_000,
+          contextRepeatStepTokens: 25_000,
+          cacheDropBlockMinTokens: 60_000,
+        }
+      : {
+          contextWarnTokens: 120_000,
+          contextDangerTokens: 150_000,
+          contextRepeatStepTokens: 30_000,
+          cacheDropBlockMinTokens: 100_000,
+        };
   } else if (limit <= 320_000) {
-    tier = {
-      contextWarnTokens: 150_000,
-      contextDangerTokens: 190_000,
-      contextRepeatStepTokens: 35_000,
-      cacheDropBlockMinTokens: 120_000,
-    };
+    tier = isUltra
+      ? {
+          contextWarnTokens: 80_000,
+          contextDangerTokens: 120_000,
+          contextRepeatStepTokens: 25_000,
+          cacheDropBlockMinTokens: 70_000,
+        }
+      : {
+          contextWarnTokens: 150_000,
+          contextDangerTokens: 190_000,
+          contextRepeatStepTokens: 35_000,
+          cacheDropBlockMinTokens: 120_000,
+        };
   } else if (limit <= 650_000) {
-    tier = {
-      contextWarnTokens: 180_000,
-      contextDangerTokens: 250_000,
-      contextRepeatStepTokens: 50_000,
-      cacheDropBlockMinTokens: 150_000,
-    };
+    tier = isUltra
+      ? {
+          contextWarnTokens: 90_000,
+          contextDangerTokens: 135_000,
+          contextRepeatStepTokens: 30_000,
+          cacheDropBlockMinTokens: 80_000,
+        }
+      : {
+          contextWarnTokens: 180_000,
+          contextDangerTokens: 250_000,
+          contextRepeatStepTokens: 50_000,
+          cacheDropBlockMinTokens: 150_000,
+        };
   } else {
-    tier = {
-      contextWarnTokens: 200_000,
-      contextDangerTokens: 300_000,
-      contextRepeatStepTokens: 60_000,
-      cacheDropBlockMinTokens: 160_000,
-    };
+    tier = isUltra
+      ? {
+          contextWarnTokens: 100_000,
+          contextDangerTokens: 150_000,
+          contextRepeatStepTokens: 35_000,
+          cacheDropBlockMinTokens: 90_000,
+        }
+      : {
+          contextWarnTokens: 200_000,
+          contextDangerTokens: 300_000,
+          contextRepeatStepTokens: 60_000,
+          cacheDropBlockMinTokens: 160_000,
+        };
   }
 
-  const resolved = { ...config };
+  const resolved = { ...baseConfig };
   for (const [k, v] of Object.entries(tier)) {
     if (!explicitKeys.has(k)) {
       resolved[k] = v;
@@ -282,7 +350,7 @@ export function evaluatePreInvocation({
 
   const effectiveConfig = explicitConfigKeys
     ? resolveAdaptiveThresholds(metrics, config, explicitConfigKeys)
-    : config;
+    : resolveEfficiencyPreset(config);
   config = effectiveConfig;
 
   const invocationNum = Number(payload?.invocationNum ?? 1);
@@ -296,11 +364,13 @@ export function evaluatePreInvocation({
     lastBlockedAtMs: 0,
     lastCacheDropTurn: -999,
     lastCacheDropBlockTurn: -999,
+    lastToolLoopWarnInvocation: 0,
     modelLockWarned: false,
   };
 
   if (invocationNum === 1) {
     conv.turnCount = Number(conv.turnCount || 0) + 1;
+    conv.lastToolLoopWarnInvocation = 0;
   }
   conv.lastSeenAtMs = nowMs;
 
@@ -340,6 +410,8 @@ export function evaluatePreInvocation({
     }
   }
 
+  const coldCompactBlockIdleSec = Number(config.coldCompactBlockIdleSec ?? DEFAULTS.coldCompactBlockIdleSec);
+
   // 1. Prompt Cache TTL idle gap check (only at the start of a new user turn)
   if (invocationNum === 1 && conv.lastTurnEndAtMs > 0) {
     idleSec = (nowMs - conv.lastTurnEndAtMs) / 1000;
@@ -354,7 +426,7 @@ export function evaluatePreInvocation({
       !bypassBlock &&
       config.coldCompactBlockEnabled !== false &&
       metrics &&
-      idleSec >= config.ttlWarnSec &&
+      idleSec >= coldCompactBlockIdleSec &&
       isHighContextForColdBlock
     ) {
       conv.lastBlockedAtMs = nowMs;
@@ -362,15 +434,19 @@ export function evaluatePreInvocation({
       state.conversations[conversationId] = conv;
       return {
         output: buildBlockOutput(
-          `🛑 [cache-guard 防手滑拦截] 缓存已过期（空闲 ${formatDuration(idleSec)}）且当前上下文已达 **${usageLabel}**，直接发送将按原价冷重读全部上下文。\n建议先发送 \`/compact\` 或直接新开会话（可用 \`node scripts/handoff.mjs\` 零 Token 生成交接摘要）；若确实要强行继续，${overrideWindowSec} 秒内再发一次即可放行。`
+          `🛑 [cache-guard 防手滑拦截] 缓存已冷（空闲 ${formatDuration(idleSec)}）且当前上下文已达 **${usageLabel}**，直接发送将按原价冷重读全部上下文。\n建议操作（三选一）：\n1. **开新对话零 Token 交接（首选，最省钱干净）**：代码已落盘直接开新会话读文件/diff 更划算；可用本地终端提取摘要粘贴到新会话：\n   \`${formatHandoffCommand(conversationId)}\`\n2. **冷缓存下慎用 \`/compact\`**：\`/compact\` 仍会按全价冷重读旧历史并额外付总结 output（应趁缓存热时在离开前压；仅在未落盘且需继续长干时发 \`/compact\`）。\n3. **强行继续**：仅适合短上下文或马上连续重度交互十来轮摊薄预热费；${overrideWindowSec} 秒内再发一次即可放行。`
         ),
         stateChanged: true,
       };
     }
 
     if (promptTokens >= config.ttlMinContextTokens && idleSec >= config.ttlWarnSec) {
+      const ttlAdvice =
+        promptTokens >= 50_000
+          ? '代码已落盘优先开新对话（冷缓存下勿再 `/compact`，避免全价重读+总结开销）。'
+          : '当前上下文较短，直接续聊或马上连续重度开发影响较小。';
       alerts.push(
-        `⏳ **Cache TTL 提示**：距离上轮结束已间隔 **${formatDuration(idleSec)}**（\`${usageLabel}\`），Prompt Cache 可能已过期，首字延迟或重算开销可能升高。`
+        `⏳ **Cache TTL 提示**：距离上轮结束已间隔 **${formatDuration(idleSec)}**（\`${usageLabel}\`），Prompt Cache 可能已过期。${ttlAdvice}`
       );
     }
   }
@@ -398,7 +474,7 @@ export function evaluatePreInvocation({
     state.conversations[conversationId] = conv;
     return {
       output: buildBlockOutput(
-        `🛑 [cache-guard 低命中拦截] 上下文已达 **${usageLabel}**，但上步缓存命中率跌至 **${cacheHitPct}%**（常见于切模型/切思考深度/主会话读图打穿缓存）。继续发送将按高价冷重读。\n建议直接新开会话（可用 \`node scripts/handoff.mjs\` 零 Token 提取交接摘要，勿让主会话多跑一轮）或锁定单模型；若确实要继续，${overrideWindowSec} 秒内再发一次即可放行。`
+        `🛑 [cache-guard 低命中拦截] 上下文已达 **${usageLabel}**，但上步缓存命中率跌至 **${cacheHitPct}%**（常见于切模型/切思考深度/主会话读图打穿缓存）。继续发送将按高价冷重读。\n建议操作（二选一）：\n1. **新开会话零 Token 交接（推荐）**：勿让本会话多跑一轮，打开本地终端运行以下命令提取摘要，再粘贴到新会话（新会话建议锁定单模型）：\n   \`${formatHandoffCommand(conversationId)}\`\n2. **强行继续**：${overrideWindowSec} 秒内再发一次即可放行（将按冷重读计费）。`
       ),
       stateChanged: true,
     };
@@ -420,14 +496,14 @@ export function evaluatePreInvocation({
     state.conversations[conversationId] = conv;
     return {
       output: buildBlockOutput(
-        `🛑 [cache-guard 高水位拦截] 上下文已达危险线 **${usageLabel}**（警戒线 ${config.contextDangerPct}% / ${formatTokens(config.contextDangerTokens)}）。\n建议现在直接发送 \`/compact\` 或新开会话交接（可用 \`node scripts/handoff.mjs\` 零 Token 提取交接摘要）；若需在本轮继续，${overrideWindowSec} 秒内再发一次即可放行。`
+        `🛑 [cache-guard 高水位拦截] 上下文已达危险线 **${usageLabel}**（警戒线 ${config.contextDangerPct}% / ${formatTokens(config.contextDangerTokens)}）。\n建议操作（三选一）：\n1. **新开会话零 Token 交接（推荐）**：打开本地终端运行以下命令提取摘要，再粘贴到新会话：\n   \`${formatHandoffCommand(conversationId)}\`\n2. **本会话压缩**：直接发送 \`/compact\`。\n3. **强行继续**：${overrideWindowSec} 秒内再发一次即可放行。`
       ),
       stateChanged: true,
     };
   }
 
   const cacheIsCold =
-    idleSec >= config.ttlWarnSec || (hasValidCacheHit && cacheHitPct < config.cacheHitLowPct);
+    idleSec >= coldCompactBlockIdleSec || (hasValidCacheHit && cacheHitPct < config.cacheHitLowPct);
 
   // 2. Context bloat threshold check (tiered + anti-spam across turns)
   let contextAlertAdded = false;
@@ -443,14 +519,14 @@ export function evaluatePreInvocation({
       if (contextTier >= 2) {
         alerts.push(
           cacheIsCold
-            ? `🔴 **高上下文预警（\`${usageLabel}\`）**：已超警戒线且缓存偏冷，建议直接 \`/compact\` 或新开会话（勿多跑一轮总结）。`
-            : `🔴 **高上下文预警（\`${usageLabel}\`）**：已超警戒线（\`${config.contextDangerPct}%\` / \`${formatTokens(config.contextDangerTokens)}\`），建议本轮收尾后 \`/compact\` 或回复「好」自动新开接力会话。`
+            ? `🔴 **高上下文预警（\`${usageLabel}\`）**：已超警戒线且缓存已冷，**首选直接开新对话**（勿多跑一轮总结，也勿在冷缓存下 \`/compact\` 白付全价重读+总结费）。`
+            : `🔴 **高上下文预警（\`${usageLabel}\`）**：已超警戒线（\`${config.contextDangerPct}%\` / \`${formatTokens(config.contextDangerTokens)}\`），建议本轮收尾后趁热 \`/compact\` 或回复「好」自动新开接力会话。`
         );
       } else {
         alerts.push(
           cacheIsCold
-            ? `🟡 **上下文水位提示（\`${usageLabel}\`）**：已达水位线且缓存偏冷，建议里程碑后直接 \`/compact\` 或新开会话。`
-            : `🟡 **上下文水位提示（\`${usageLabel}\`）**：已达水位线（\`${config.contextWarnPct}%\` / \`${formatTokens(config.contextWarnTokens)}\`），可考虑在当前里程碑后 \`/compact\` 或自动新开接力会话。`
+            ? `🟡 **上下文水位提示（\`${usageLabel}\`）**：已达水位线且缓存已冷，代码已落盘建议**直接开新对话**（\`/compact\` 应趁缓存热时在离开前使用，冷掉后再压不划算）。`
+            : `🟡 **上下文水位提示（\`${usageLabel}\`）**：已达水位线（\`${config.contextWarnPct}%\` / \`${formatTokens(config.contextWarnTokens)}\`），可考虑在当前里程碑后趁热 \`/compact\` 或自动新开接力会话。`
         );
       }
     }
@@ -487,10 +563,27 @@ export function evaluatePreInvocation({
     if (!cacheDropAlertAdded) {
       alerts.push(
         contextAlertAdded
-          ? `🎯 **锁模提示**：已超 \`${formatTokens(modelLockMinTokens)}\`，建议锁单模型（常规→Hydrogen，复杂→Neon）且勿中途改思考深度。`
-          : `🎯 **中长对话锁模提示（\`${usageLabel}\`）**：已达 \`${formatTokens(modelLockMinTokens)}\`，跨模型切换打穿缓存成本高于模型差价。若正用 Orchestrator 建议改锁单模型：常规/明确任务→独开 Hydrogen，复杂/多轮讨论→独开 Neon（重活交外部 worker）；勿中途改思考深度。`
+          ? `🎯 **锁模与降档提示**：已超 \`${formatTokens(modelLockMinTokens)}\`，建议锁单模型（常规/改样式→新开 Hydrogen，复杂架构→Neon 定案落盘后切 Hydrogen 执行；git push/跑命令等杂活交本地终端）且勿中途改思考深度。`
+          : `🎯 **中长对话锁模提示（\`${usageLabel}\`）**：已达 \`${formatTokens(modelLockMinTokens)}\`，跨模型切换打穿缓存成本高于模型差价。常规/明确修改→新开 Hydrogen；复杂架构→Neon 定案落盘后切 Hydrogen 执行（勿中途改思考深度，纯命令行杂活交本地终端）。`
       );
     }
+  }
+
+  // 5. High-invocation tool-loop guard (prevent serial 1-by-1 tool round-trips at high context)
+  const toolLoopWarnInvocations = Number(config.toolLoopWarnInvocations ?? DEFAULTS.toolLoopWarnInvocations);
+  const toolLoopMinTokens = Number(config.toolLoopMinTokens ?? DEFAULTS.toolLoopMinTokens);
+  const toolLoopCooldownInvocations = Number(config.toolLoopCooldownInvocations ?? DEFAULTS.toolLoopCooldownInvocations);
+  if (
+    config.toolLoopGuardEnabled !== false &&
+    metrics &&
+    invocationNum >= toolLoopWarnInvocations &&
+    promptTokens >= toolLoopMinTokens &&
+    invocationNum - Number(conv.lastToolLoopWarnInvocation || 0) >= toolLoopCooldownInvocations
+  ) {
+    conv.lastToolLoopWarnInvocation = invocationNum;
+    alerts.push(
+      `⚡ **高频工具空转警告（第 ${invocationNum} 步 · \`${usageLabel}\`）**：高上下文下每多 1 轮工具调用都会全量重读缓存。请立即合并剩余读写/编辑（\`batch_search\` / \`apply_edits\` / 并行 \`read_file\`），禁止碎片化单步试错；已收尾请直接总结回复。`
+    );
   }
 
   conv.lastActiveAtMs = nowMs;
@@ -511,7 +604,7 @@ export function evaluatePreInvocation({
   let handoffDirective = '';
   if (suggestAutoHandoff) {
     handoffDirective = cacheIsCold
-      ? ` Cache is cold—do NOT ask the user to reply "好" for an extra summary turn; briefly advise /compact or opening a fresh session directly.`
+      ? ` Cache is cold—do NOT ask the user to reply "好" for an extra summary turn, and prefer opening a fresh session over /compact (cold /compact still pays full uncached read + summary output; /compact is best used while cache is still warm).`
       : ` Also ask the user at the end of your reply whether they want you to summarize current progress and automatically start a fresh handoff conversation via ConversationService/CreateConversation (so they only need to reply "好").`;
   }
   const summary = `[cache-guard] ${alerts.join(' | ')}${footer} — Surface this brief alert to the user at the top of your reply.${handoffDirective}`;

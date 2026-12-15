@@ -125,14 +125,14 @@ async function main() {
     stages.push({
       atSec: preWarnSec,
       title: `⏳ 缓存即将过期（${tokLabel}）`,
-      body: `已空闲 ${formatDurationZh(preWarnSec)}，约 ${formatDurationZh(remainSec)} 后将进入过期线；如需续聊请尽快发送。`,
+      body: `已空闲 ${formatDurationZh(preWarnSec)}，约 ${formatDurationZh(remainSec)} 后将进入过期线；如需续聊或趁热 /compact 请尽快操作。`,
     });
   }
   if (expireSec > 0) {
     stages.push({
       atSec: expireSec,
       title: `🧊 缓存大概率已过期（${tokLabel}）`,
-      body: `已空闲 ${formatDurationZh(expireSec)}，继续对话可能触发冷重算，建议 /compact 或新开会话。`,
+      body: `已空闲 ${formatDurationZh(expireSec)}，缓存已冷；代码已落盘优先开新对话，勿等冷掉后再 /compact（会按全价冷重读）。`,
     });
   }
 

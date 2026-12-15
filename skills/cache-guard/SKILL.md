@@ -15,6 +15,16 @@ Use these thresholds as guidance when the user asks about cache usage, context p
 - Treat an idle gap of at least 55 seconds with at least 30k context tokens as possible cache TTL expiry, not proof that the cache expired.
 - Treat cache hit below 30% as a warning only when reliable telemetry for this same Codex session explicitly reports it; apply the source plugin's 2-turn cooldown.
 - At 50k+ context tokens in Antigravity, trigger a one-time single-model lock reminder: avoid Orchestrator (Neon ↔ Hydrogen) cross-model switching on mid/long conversations (routine/clear tasks -> Hydrogen; complex/multi-turn discussions -> Neon; reserve Orchestrator for fresh `<50k` one-way plan-then-batch-execute sessions), and avoid mid-session thinking-effort switches.
+- In `ultra` efficiency mode (`efficiencyMode: "ultra"`): tighten adaptive warn/danger thresholds (`75k–100k` warn / `110k–150k` danger, `40%`/`60%` window), trigger model-lock & Neon-to-Hydrogen handoff guidance at `40k`, and trigger tool-loop batching alerts at `>= 6` tool invocations (`>= 50k` tokens; `>= 8` invocations / `>= 80k` in `balanced` mode).
+- Keep Neon for architecture/planning (`<40k` -> persist `PLAN.md`), then execute UI/implementation in a fresh Hydrogen session; run pure local commands (`git push`, `git status`) in terminal rather than high-context turns.
+
+## Cold-Cache & Compaction Policy (Idle > 5 min / TTL Expired)
+
+When the prompt cache is already cold (e.g., idle > ~5 minutes or cache hit dropped), choose based on billing timing:
+
+1. **Prefer a fresh conversation (default best choice)**: Especially when old context is long (`>= 50k–100k` tokens) or code changes are already on disk. In a fresh session, reading target files / `git diff` / a handoff note avoids paying full uncached input price for cluttered history.
+2. **Continue directly only when cheap or amortized**: Safe when old context is short (`< 30k–50k` tokens), or when critical unpersisted discussion exists and you will immediately run 10+ heavy turns to amortize the one-time warmup. Never ask 1–2 quick questions on a cold `150k+` history.
+3. **Do NOT `/compact` after cache goes cold**: `/compact` still reads the entire cold history at full uncached input price plus summary output tokens. Run `/compact` **while cache is still warm** (before stepping away, after a milestone, or near context limits). Only `/compact` on a cold cache if the history is very long, unpersisted, and you must keep the thread for many more turns.
 
 ## Data limits
 

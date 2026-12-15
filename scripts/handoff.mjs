@@ -15,7 +15,7 @@ Options:
   -c, --conversation <id>  Conversation ID (default: $ANTIGRAVITY_CONVERSATION_ID or latest transcript)
       --transcript <path>  Explicit path to transcript.jsonl
   -n, --turns <num>        Recent user/assistant turns to include (default: 5)
-      --max-chars <num>    Max characters per assistant reply excerpt (default: 600)
+      --max-chars <num>    Max characters per older reply excerpt (default: 600; latest >= 3000)
       --cwd <path>         Optional git workspace path to include branch/status/recent commits
   -o, --out <path>         Write handoff Markdown/JSON to file instead of stdout
       --json               Output structured JSON instead of Markdown
@@ -175,13 +175,13 @@ export function buildHandoffFromTranscript({
     lastCacheReadTokens,
     totalUserTurns: userTurns.length,
     firstUserRequest: userTurns[0] ? truncateText(userTurns[0].text, 300) : '',
-    recentUserTurns: userTurns.slice(-maxTurns).map((t) => ({
+    recentUserTurns: userTurns.slice(-maxTurns).map((t, idx, arr) => ({
       timestamp: t.timestamp,
-      text: truncateText(t.text, 300),
+      text: truncateText(t.text, idx === arr.length - 1 ? 1500 : 300),
     })),
-    recentAssistantReplies: assistantReplies.slice(-Math.min(3, maxTurns)).map((r) => ({
+    recentAssistantReplies: assistantReplies.slice(-Math.min(3, maxTurns)).map((r, idx, arr) => ({
       timestamp: r.timestamp,
-      text: truncateText(r.text, maxReplyChars),
+      text: truncateText(r.text, idx === arr.length - 1 ? Math.max(maxReplyChars, 3000) : maxReplyChars),
     })),
     git: gitCwd ? collectGitSnapshot(gitCwd) : null,
   };
