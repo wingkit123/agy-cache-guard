@@ -16,6 +16,7 @@ Use these thresholds as guidance when the user asks about cache usage, context p
 - Treat cache hit below 30% as a warning only when reliable telemetry for this same Codex session explicitly reports it; apply the source plugin's 2-turn cooldown.
 - At 50k+ context tokens in Antigravity, trigger a one-time single-model lock reminder: avoid Orchestrator (Neon ↔ Hydrogen) cross-model switching on mid/long conversations (routine/clear tasks -> Hydrogen; complex/multi-turn discussions -> Neon; reserve Orchestrator for fresh `<50k` one-way plan-then-batch-execute sessions), and avoid mid-session thinking-effort switches.
 - In `ultra` efficiency mode (`efficiencyMode: "ultra"`): tighten adaptive warn/danger thresholds (`75k–100k` warn / `110k–150k` danger, `40%`/`60%` window), trigger model-lock & Neon-to-Hydrogen handoff guidance at `40k`, and trigger tool-loop batching alerts at `>= 6` tool invocations (`>= 50k` tokens; `>= 8` invocations / `>= 80k` in `balanced` mode).
+- Users can check or switch modes anytime via `node "<pluginDir>/scripts/mode.mjs" [balanced|ultra|--pick]` without manually editing JSON.
 - Keep Neon for architecture/planning (`<40k` -> persist `PLAN.md`), then execute UI/implementation in a fresh Hydrogen session; run pure local commands (`git push`, `git status`) in terminal rather than high-context turns.
 
 ## Cold-Cache & Compaction Policy (Idle > 5 min / TTL Expired)

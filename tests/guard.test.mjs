@@ -555,4 +555,51 @@ function runHandoffTests() {
 }
 
 runHandoffTests();
+
+function runModeCliTests() {
+  const dir = mkdtempSync(join(tmpdir(), 'cache-guard-mode-'));
+  try {
+    const cfgPath = join(dir, 'config.json');
+    writeFileSync(cfgPath, JSON.stringify({ ttlWarnSec: 240, reminderEnabled: true }), 'utf8');
+
+    const env = { ...process.env, PLUGIN_DATA: dir };
+    const execMode = (args) =>
+      spawnSync('node', [resolve(ROOT_DIR, 'scripts', 'mode.mjs'), ...args], {
+        cwd: ROOT_DIR,
+        env,
+        encoding: 'utf8',
+      });
+
+    // Default status before efficiencyMode is set
+    const statusBefore = JSON.parse(execMode(['status', '--json']).stdout);
+    assert.equal(statusBefore.mode, 'balanced');
+    assert.equal(statusBefore.explicit, false);
+
+    // Switch to ultra while preserving existing custom keys
+    const setUltra = execMode(['ultra', '--json']);
+    assert.equal(setUltra.status, 0);
+    const ultraRes = JSON.parse(setUltra.stdout);
+    assert.equal(ultraRes.mode, 'ultra');
+    assert.deepEqual(ultraRes.preservedKeys.sort(), ['reminderEnabled', 'ttlWarnSec']);
+
+    const saved = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    assert.equal(saved.efficiencyMode, 'ultra');
+    assert.equal(saved.ttlWarnSec, 240);
+    assert.equal(saved.reminderEnabled, true);
+
+    // Switch back to balanced
+    const setBalanced = execMode(['balanced']);
+    assert.equal(setBalanced.status, 0);
+    assert.match(setBalanced.stdout, /ultra -> balanced/);
+
+    // Invalid mode fails cleanly
+    const bad = execMode(['turbo']);
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stderr, /Invalid mode/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+runModeCliTests();
 console.log('cache-guard tests passed.');

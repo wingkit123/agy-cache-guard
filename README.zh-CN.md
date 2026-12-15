@@ -48,13 +48,46 @@ git clone https://github.com/wingkit123/agy-cache-guard.git "$env:USERPROFILE\.g
 
 安装完成后，在 Antigravity 中开启一个**新会话**即可激活全部 Hook（也可在 **Customizations -> 已安装 -> `cache-guard`** 中查看或开关）。
 
+## 效率模式选择（`balanced` vs `ultra`）
+
+插件默认使用 `balanced`（平衡模式），对一般用户更温和；如果你追求极致的缓存命中率与 Token 消耗性价比，可以一键切到 `ultra` 模式：
+
+| 指标 | `balanced`（默认） | `ultra`（极致省流） |
+| :--- | :--- | :--- |
+| 上下文预警 / 危险比例 | `60%` / `75%` | `40%` / `60%` |
+| 200k 窗口预警 / 危险线 | `120k` / `150k` | `75k` / `110k` |
+| 单模型锁定 / 降档提示 | `50k` | `40k` |
+| 低命中率硬拦截门槛 | `100k–150k+` | `60k–80k+` |
+| 工具连续空转警告 | 第 `8` 步（`>= 80k`） | 第 `6` 步（`>= 50k`） |
+
+### 一键切换模式（保留其他自定义配置）
+
+```bash
+# 查看当前模式
+node ~/.gemini/config/plugins/cache-guard/scripts/mode.mjs
+
+# 切换为 ultra 或 balanced
+node ~/.gemini/config/plugins/cache-guard/scripts/mode.mjs ultra
+node ~/.gemini/config/plugins/cache-guard/scripts/mode.mjs balanced
+
+# 交互式选择
+node ~/.gemini/config/plugins/cache-guard/scripts/mode.mjs --pick
+```
+
+Windows PowerShell 也可在安装时直接指定模式：
+
+```powershell
+$env:CACHE_GUARD_MODE = "ultra"; irm https://raw.githubusercontent.com/wingkit123/agy-cache-guard/main/install.ps1 | iex
+```
+
 ## 自定义阈值（可选）
 
 插件开箱即用。如需微调触发阈值，可在 `PLUGIN_DATA` 目录（默认 `~/.gemini/antigravity/plugin_data/cache-guard/config.json`）新建 `config.json` 覆盖对应字段：
 
 ```json
 {
-  "ttlWarnSec": 55,
+  "efficiencyMode": "balanced",
+  "ttlWarnSec": 1800,
   "ttlMinContextTokens": 30000,
   "contextWarnTokens": 120000,
   "contextDangerTokens": 150000,

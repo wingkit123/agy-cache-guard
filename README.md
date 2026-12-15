@@ -47,13 +47,50 @@ git clone https://github.com/wingkit123/agy-cache-guard.git "$env:USERPROFILE\.g
 
 Open a **new session** in Antigravity (or check **Customizations -> Installed -> `cache-guard`**) to activate all hooks.
 
+## Efficiency Modes (`balanced` vs `ultra`)
+
+`cache-guard` defaults to `balanced` so general users aren't interrupted too early. If you want maximum prompt-cache hit rate and minimum token cost, switch to `ultra`:
+
+| Setting | `balanced` (default) | `ultra` (max efficiency) |
+| :--- | :--- | :--- |
+| Context warn / danger % | `60%` / `75%` | `40%` / `60%` |
+| 200k window warn / danger | `120k` / `150k` | `75k` / `110k` |
+| Single-model lock hint | `50k` | `40k` |
+| Cold/low-hit hard block | `100k–150k+` | `60k–80k+` |
+| Serial tool-loop guard | Step `8` (`>= 80k`) | Step `6` (`>= 50k`) |
+
+### Switch Mode Anytime (1 Command)
+
+```bash
+# Check current mode
+node ~/.gemini/config/plugins/cache-guard/scripts/mode.mjs
+
+# Switch to ultra or balanced (preserves all other config.json keys)
+node ~/.gemini/config/plugins/cache-guard/scripts/mode.mjs ultra
+node ~/.gemini/config/plugins/cache-guard/scripts/mode.mjs balanced
+
+# Interactive picker
+node ~/.gemini/config/plugins/cache-guard/scripts/mode.mjs --pick
+```
+
+Or pre-select during installation:
+
+```powershell
+$env:CACHE_GUARD_MODE = "ultra"; irm https://raw.githubusercontent.com/wingkit123/agy-cache-guard/main/install.ps1 | iex
+```
+
+```bash
+CACHE_GUARD_MODE=ultra curl -fsSL https://raw.githubusercontent.com/wingkit123/agy-cache-guard/main/install.sh | sh
+```
+
 ## Configuration (Optional)
 
 Default thresholds work out of the box. To override any threshold, create `config.json` inside the plugin's `PLUGIN_DATA` directory (by default `~/.gemini/antigravity/plugin_data/cache-guard/config.json`):
 
 ```json
 {
-  "ttlWarnSec": 55,
+  "efficiencyMode": "balanced",
+  "ttlWarnSec": 1800,
   "ttlMinContextTokens": 30000,
   "contextWarnTokens": 120000,
   "contextDangerTokens": 150000,
