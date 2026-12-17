@@ -602,4 +602,79 @@ function runModeCliTests() {
 }
 
 runModeCliTests();
+
+function runUltraIdleAndStaleMetricsTests() {
+  const base = 1_700_000_000_000;
+  const state = { conversations: {} };
+
+  // 1. Ultra mode tightens coldCompactBlockIdleSec to 240s (4m TTL cliff), blocking BEFORE burning cold cache
+  state.conversations.ultraIdle = {
+    turnCount: 3,
+    lastSeenAtMs: base,
+    lastTurnEndAtMs: base,
+    lastActiveAtMs: base,
+    lastContextWarnTier: 0,
+    lastBlockedTier: 0,
+    lastCacheDropTurn: -999,
+    modelLockWarned: true,
+  };
+  let res = evaluatePreInvocation({
+    payload: { conversationId: 'ultraIdle', invocationNum: 1, lastUserInput: '继续查一下' },
+    state,
+    metrics: { promptTokens: 82_000, usedPct: 32, cacheHitPct: 92, ttftSec: 3.2, sessionCostUsd: 0.54 },
+    config: { ...DEFAULT_CONFIG, coldCompactBlockIdleSec: 5400, efficiencyMode: 'ultra', ttlWarnSec: 240 },
+    explicitConfigKeys: new Set(['efficiencyMode', 'ttlWarnSec']),
+    nowMs: base + 300_000, // 5m idle (> 240s ultra coldCompactBlockIdleSec)
+  });
+  assert.equal(res.output.terminationBehavior, 'terminate');
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /防手滑拦截/);
+
+  // 2. Stale live snapshot (metrics = null) still falls back to persisted conv.lastMetrics for idle block
+  state.conversations.staleSnap = {
+    turnCount: 4,
+    lastSeenAtMs: base,
+    lastTurnEndAtMs: base,
+    lastActiveAtMs: base,
+    lastContextWarnTier: 0,
+    lastBlockedTier: 0,
+    lastCacheDropTurn: -999,
+    modelLockWarned: true,
+    lastMetrics: { promptTokens: 82_000, usedPct: 32, contextLimit: 256_000, updatedAtMs: base },
+  };
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'staleSnap', invocationNum: 1, lastUserInput: '继续' },
+    state,
+    metrics: null,
+    config: { ...DEFAULT_CONFIG, coldCompactBlockIdleSec: 5400, efficiencyMode: 'ultra', ttlWarnSec: 240 },
+    explicitConfigKeys: new Set(['efficiencyMode', 'ttlWarnSec']),
+    nowMs: base + 3_900_000, // 65m idle with stale snapshot
+  });
+  assert.equal(res.output.terminationBehavior, 'terminate');
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /防手滑拦截/);
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /32\.0% \(82\.0k\)/);
+
+  // 3. Low-hit block message mentions idle TTL expiry alongside model/effort/image causes
+  state.conversations.lowHitMsg = {
+    turnCount: 2,
+    lastSeenAtMs: base,
+    lastTurnEndAtMs: base,
+    lastActiveAtMs: base,
+    lastContextWarnTier: 0,
+    lastBlockedTier: 0,
+    lastCacheDropTurn: -999,
+    modelLockWarned: true,
+  };
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'lowHitMsg', invocationNum: 1, lastUserInput: '继续' },
+    state,
+    metrics: { promptTokens: 81_900, usedPct: 32, cacheHitPct: 0, ttftSec: 2.7, sessionCostUsd: 0.67 },
+    config: { ...DEFAULT_CONFIG, coldCompactBlockIdleSec: 5400, efficiencyMode: 'ultra' },
+    explicitConfigKeys: new Set(['efficiencyMode']),
+    nowMs: base + 10_000,
+  });
+  assert.equal(res.output.terminationBehavior, 'terminate');
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /停顿过久缓存过期/);
+}
+
+runUltraIdleAndStaleMetricsTests();
 console.log('cache-guard tests passed.');

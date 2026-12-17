@@ -248,6 +248,7 @@ export function resolveEfficiencyPreset(config, explicitKeys = new Set()) {
     contextWarnPct: 40,
     contextDangerPct: 60,
     cacheDropBlockMinTokens: 70_000,
+    coldCompactBlockIdleSec: 240,
     modelLockMinTokens: 40_000,
     toolLoopWarnInvocations: 6,
     toolLoopMinTokens: 50_000,
@@ -348,11 +349,6 @@ export function evaluatePreInvocation({
   const conversationId = String(payload?.conversationId || '').trim();
   if (!conversationId) return { output: {}, stateChanged: false };
 
-  const effectiveConfig = explicitConfigKeys
-    ? resolveAdaptiveThresholds(metrics, config, explicitConfigKeys)
-    : resolveEfficiencyPreset(config);
-  config = effectiveConfig;
-
   const invocationNum = Number(payload?.invocationNum ?? 1);
   const conv = state.conversations[conversationId] || {
     turnCount: 0,
@@ -368,6 +364,35 @@ export function evaluatePreInvocation({
     modelLockWarned: false,
   };
 
+  if (metrics && Number(metrics.promptTokens || 0) > 0) {
+    conv.lastMetrics = {
+      promptTokens: Number(metrics.promptTokens),
+      usedPct: Number(metrics.usedPct || 0),
+      contextLimit: inferContextLimit(metrics),
+      updatedAtMs: nowMs,
+    };
+  }
+
+  // Fall back to persisted token/window size when the live snapshot is stale (>5m idle/sleep),
+  // leaving cacheHitPct/ttftSec/cost null so post-step hit checks never fire on stale values.
+  const activeMetrics =
+    metrics ||
+    (conv.lastMetrics && Number(conv.lastMetrics.promptTokens || 0) > 0
+      ? {
+          promptTokens: Number(conv.lastMetrics.promptTokens || 0),
+          usedPct: Number(conv.lastMetrics.usedPct || 0),
+          contextLimit: conv.lastMetrics.contextLimit ?? null,
+          cacheHitPct: null,
+          ttftSec: null,
+          sessionCostUsd: null,
+        }
+      : null);
+
+  const effectiveConfig = explicitConfigKeys
+    ? resolveAdaptiveThresholds(activeMetrics, config, explicitConfigKeys)
+    : resolveEfficiencyPreset(config);
+  config = effectiveConfig;
+
   if (invocationNum === 1) {
     conv.turnCount = Number(conv.turnCount || 0) + 1;
     conv.lastToolLoopWarnInvocation = 0;
@@ -375,9 +400,9 @@ export function evaluatePreInvocation({
   conv.lastSeenAtMs = nowMs;
 
   const alerts = [];
-  const promptTokens = metrics ? Number(metrics.promptTokens || 0) : 0;
-  const usedPct = metrics ? Number(metrics.usedPct || 0) : 0;
-  const cacheHitPct = metrics?.cacheHitPct ?? null;
+  const promptTokens = activeMetrics ? Number(activeMetrics.promptTokens || 0) : 0;
+  const usedPct = activeMetrics ? Number(activeMetrics.usedPct || 0) : 0;
+  const cacheHitPct = activeMetrics?.cacheHitPct ?? null;
   const hasValidCacheHit = cacheHitPct !== null && Number.isFinite(cacheHitPct);
   const usageLabel = formatUsageLabel(promptTokens, usedPct);
   let suggestAutoHandoff = false;
@@ -398,7 +423,7 @@ export function evaluatePreInvocation({
 
   // Compute context tier upfront so pre-emptive gates and alerts share one source of truth.
   let contextTier = 0;
-  if (metrics && (promptTokens >= config.contextWarnTokens || usedPct >= config.contextWarnPct)) {
+  if (activeMetrics && (promptTokens >= config.contextWarnTokens || usedPct >= config.contextWarnPct)) {
     if (promptTokens >= config.contextDangerTokens || usedPct >= config.contextDangerPct) {
       const stepsAbove = Math.max(
         0,
@@ -425,7 +450,7 @@ export function evaluatePreInvocation({
     if (
       !bypassBlock &&
       config.coldCompactBlockEnabled !== false &&
-      metrics &&
+      activeMetrics &&
       idleSec >= coldCompactBlockIdleSec &&
       isHighContextForColdBlock
     ) {
@@ -461,7 +486,7 @@ export function evaluatePreInvocation({
     invocationNum === 1 &&
     !bypassBlock &&
     config.cacheDropBlockEnabled !== false &&
-    metrics &&
+    activeMetrics &&
     hasValidCacheHit &&
     cacheHitPct < config.cacheHitLowPct &&
     isHighContextForCacheDropBlock &&
@@ -474,7 +499,7 @@ export function evaluatePreInvocation({
     state.conversations[conversationId] = conv;
     return {
       output: buildBlockOutput(
-        `🛑 [cache-guard 低命中拦截] 上下文已达 **${usageLabel}**，但上步缓存命中率跌至 **${cacheHitPct}%**（常见于切模型/切思考深度/主会话读图打穿缓存）。继续发送将按高价冷重读。\n建议操作（二选一）：\n1. **新开会话零 Token 交接（推荐）**：勿让本会话多跑一轮，打开本地终端运行以下命令提取摘要，再粘贴到新会话（新会话建议锁定单模型）：\n   \`${formatHandoffCommand(conversationId)}\`\n2. **强行继续**：${overrideWindowSec} 秒内再发一次即可放行（将按冷重读计费）。`
+        `🛑 [cache-guard 低命中拦截] 上下文已达 **${usageLabel}**，但上步缓存命中率跌至 **${cacheHitPct}%**（常见于停顿过久缓存过期/切模型/切思考深度/主会话读图打穿缓存）。继续发送将按高价冷重读。\n建议操作（二选一）：\n1. **新开会话零 Token 交接（推荐）**：勿让本会话多跑一轮，打开本地终端运行以下命令提取摘要，再粘贴到新会话（新会话建议锁定单模型）：\n   \`${formatHandoffCommand(conversationId)}\`\n2. **强行继续**：${overrideWindowSec} 秒内再发一次即可放行（将按冷重读计费）。`
       ),
       stateChanged: true,
     };
@@ -485,7 +510,7 @@ export function evaluatePreInvocation({
     invocationNum === 1 &&
     !bypassBlock &&
     config.dangerContextBlockEnabled !== false &&
-    metrics &&
+    activeMetrics &&
     contextTier >= 2 &&
     contextTier > Number(conv.lastBlockedTier || 0)
   ) {
@@ -536,7 +561,7 @@ export function evaluatePreInvocation({
   let cacheDropAlertAdded = false;
   if (
     invocationNum === 1 &&
-    metrics &&
+    activeMetrics &&
     hasValidCacheHit &&
     promptTokens >= config.cacheDropMinTokens &&
     cacheHitPct < config.cacheHitLowPct &&
@@ -554,7 +579,7 @@ export function evaluatePreInvocation({
   if (
     invocationNum === 1 &&
     config.modelLockHintEnabled !== false &&
-    metrics &&
+    activeMetrics &&
     modelLockMinTokens > 0 &&
     promptTokens >= modelLockMinTokens &&
     !conv.modelLockWarned
@@ -575,7 +600,7 @@ export function evaluatePreInvocation({
   const toolLoopCooldownInvocations = Number(config.toolLoopCooldownInvocations ?? DEFAULTS.toolLoopCooldownInvocations);
   if (
     config.toolLoopGuardEnabled !== false &&
-    metrics &&
+    activeMetrics &&
     invocationNum >= toolLoopWarnInvocations &&
     promptTokens >= toolLoopMinTokens &&
     invocationNum - Number(conv.lastToolLoopWarnInvocation || 0) >= toolLoopCooldownInvocations
@@ -594,11 +619,11 @@ export function evaluatePreInvocation({
   }
 
   const extras = [];
-  if (metrics?.ttftSec != null && Number.isFinite(metrics.ttftSec) && metrics.ttftSec >= 18) {
-    extras.push(`上步 TTFT ${metrics.ttftSec.toFixed(1)}s`);
+  if (activeMetrics?.ttftSec != null && Number.isFinite(activeMetrics.ttftSec) && activeMetrics.ttftSec >= 18) {
+    extras.push(`上步 TTFT ${activeMetrics.ttftSec.toFixed(1)}s`);
   }
-  if (metrics?.sessionCostUsd != null && Number.isFinite(metrics.sessionCostUsd) && metrics.sessionCostUsd > 0) {
-    extras.push(`会话累计 $${metrics.sessionCostUsd.toFixed(2)}`);
+  if (activeMetrics?.sessionCostUsd != null && Number.isFinite(activeMetrics.sessionCostUsd) && activeMetrics.sessionCostUsd > 0) {
+    extras.push(`会话累计 $${activeMetrics.sessionCostUsd.toFixed(2)}`);
   }
   const footer = extras.length > 0 ? ` (${extras.join(' · ')})` : '';
   let handoffDirective = '';
@@ -722,6 +747,14 @@ function main() {
         );
         const promptTokens = metrics ? Number(metrics.promptTokens || 0) : 0;
         const usedPct = metrics ? Number(metrics.usedPct || 0) : 0;
+        if (metrics && promptTokens > 0) {
+          conv.lastMetrics = {
+            promptTokens,
+            usedPct,
+            contextLimit: inferContextLimit(metrics),
+            updatedAtMs: nowMs,
+          };
+        }
         if (config.reminderEnabled && promptTokens >= Number(config.reminderMinContextTokens || 0)) {
           const token = `${nowMs}-${process.pid}`;
           conv.reminderToken = token;
