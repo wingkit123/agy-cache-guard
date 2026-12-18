@@ -15,7 +15,7 @@ export const MODE_SUMMARIES = {
   },
   ultra: {
     label: 'ultra (max cache & token efficiency)',
-    description: 'Tighter thresholds for minimum token spend (40%/60% window, 40k model lock, 6-step tool guard).',
+    description: 'Tighter thresholds for minimum token spend (55%/70% window, 40k model lock, 6-step tool guard).',
   },
 };
 

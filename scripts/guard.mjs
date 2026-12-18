@@ -150,12 +150,12 @@ function cancelReminder(conv) {
   conv.reminderToken = '';
 }
 
-function scheduleReminder({ statePath, conversationId, token, promptTokens, usedPct, config }) {
+function scheduleReminder({ statePath, conversationId, token, promptTokens, usedPct, config, instantAlert = null }) {
   if (!config.reminderEnabled) return 0;
   const preWarnSec = Number(config.reminderPreWarnSec || 0);
   const expireSec = Number(config.reminderExpireSec || 0);
-  if (preWarnSec <= 0 && expireSec <= 0) return 0;
-  if (promptTokens < Number(config.reminderMinContextTokens || 0)) return 0;
+  const hasStages = (preWarnSec > 0 || expireSec > 0) && promptTokens >= Number(config.reminderMinContextTokens || 0);
+  if (!hasStages && !instantAlert) return 0;
 
   const reminderScript = join(dirname(fileURLToPath(import.meta.url)), 'reminder.mjs');
   if (!existsSync(reminderScript)) return 0;
@@ -171,8 +171,9 @@ function scheduleReminder({ statePath, conversationId, token, promptTokens, used
           token,
           promptTokens,
           usedPct,
-          preWarnSec,
-          expireSec,
+          preWarnSec: hasStages ? preWarnSec : 0,
+          expireSec: hasStages ? expireSec : 0,
+          instantAlert,
         }),
       ],
       {
@@ -242,11 +243,11 @@ export function inferContextLimit(metrics) {
 export function resolveEfficiencyPreset(config, explicitKeys = new Set()) {
   if (!config || config.efficiencyMode !== 'ultra') return config;
   const ultraDefaults = {
-    contextWarnTokens: 80_000,
-    contextDangerTokens: 120_000,
-    contextRepeatStepTokens: 25_000,
-    contextWarnPct: 40,
-    contextDangerPct: 60,
+    contextWarnTokens: 130_000,
+    contextDangerTokens: 175_000,
+    contextRepeatStepTokens: 35_000,
+    contextWarnPct: 55,
+    contextDangerPct: 70,
     cacheDropBlockMinTokens: 70_000,
     coldCompactBlockIdleSec: 240,
     modelLockMinTokens: 40_000,
@@ -274,9 +275,9 @@ export function resolveAdaptiveThresholds(metrics, config, explicitKeys = new Se
   if (limit <= 220_000) {
     tier = isUltra
       ? {
-          contextWarnTokens: 75_000,
-          contextDangerTokens: 110_000,
-          contextRepeatStepTokens: 25_000,
+          contextWarnTokens: 100_000,
+          contextDangerTokens: 140_000,
+          contextRepeatStepTokens: 30_000,
           cacheDropBlockMinTokens: 60_000,
         }
       : {
@@ -288,9 +289,9 @@ export function resolveAdaptiveThresholds(metrics, config, explicitKeys = new Se
   } else if (limit <= 320_000) {
     tier = isUltra
       ? {
-          contextWarnTokens: 80_000,
-          contextDangerTokens: 120_000,
-          contextRepeatStepTokens: 25_000,
+          contextWarnTokens: 130_000,
+          contextDangerTokens: 175_000,
+          contextRepeatStepTokens: 35_000,
           cacheDropBlockMinTokens: 70_000,
         }
       : {
@@ -302,9 +303,9 @@ export function resolveAdaptiveThresholds(metrics, config, explicitKeys = new Se
   } else if (limit <= 650_000) {
     tier = isUltra
       ? {
-          contextWarnTokens: 90_000,
-          contextDangerTokens: 135_000,
-          contextRepeatStepTokens: 30_000,
+          contextWarnTokens: 150_000,
+          contextDangerTokens: 220_000,
+          contextRepeatStepTokens: 45_000,
           cacheDropBlockMinTokens: 80_000,
         }
       : {
@@ -316,9 +317,9 @@ export function resolveAdaptiveThresholds(metrics, config, explicitKeys = new Se
   } else {
     tier = isUltra
       ? {
-          contextWarnTokens: 100_000,
-          contextDangerTokens: 150_000,
-          contextRepeatStepTokens: 35_000,
+          contextWarnTokens: 180_000,
+          contextDangerTokens: 260_000,
+          contextRepeatStepTokens: 50_000,
           cacheDropBlockMinTokens: 90_000,
         }
       : {
@@ -336,6 +337,23 @@ export function resolveAdaptiveThresholds(metrics, config, explicitKeys = new Se
     }
   }
   return resolved;
+}
+
+function computeContextTier(metrics, config) {
+  if (!metrics) return 0;
+  const promptTokens = Number(metrics.promptTokens || 0);
+  const usedPct = Number(metrics.usedPct || 0);
+  if (promptTokens < config.contextWarnTokens && usedPct < config.contextWarnPct) {
+    return 0;
+  }
+  if (promptTokens >= config.contextDangerTokens || usedPct >= config.contextDangerPct) {
+    const stepsAbove = Math.max(
+      0,
+      Math.floor((promptTokens - config.contextDangerTokens) / config.contextRepeatStepTokens)
+    );
+    return 2 + stepsAbove;
+  }
+  return 1;
 }
 
 export function evaluatePreInvocation({
@@ -422,18 +440,7 @@ export function evaluatePreInvocation({
   const bypassBlock = isWithinOverrideWindow || isHandoffOrCompactInput(payload?.lastUserInput);
 
   // Compute context tier upfront so pre-emptive gates and alerts share one source of truth.
-  let contextTier = 0;
-  if (activeMetrics && (promptTokens >= config.contextWarnTokens || usedPct >= config.contextWarnPct)) {
-    if (promptTokens >= config.contextDangerTokens || usedPct >= config.contextDangerPct) {
-      const stepsAbove = Math.max(
-        0,
-        Math.floor((promptTokens - config.contextDangerTokens) / config.contextRepeatStepTokens)
-      );
-      contextTier = 2 + stepsAbove;
-    } else {
-      contextTier = 1;
-    }
-  }
+  const contextTier = computeContextTier(activeMetrics, config);
 
   const coldCompactBlockIdleSec = Number(config.coldCompactBlockIdleSec ?? DEFAULTS.coldCompactBlockIdleSec);
 
@@ -505,14 +512,14 @@ export function evaluatePreInvocation({
     };
   }
 
-  // 1c. Pre-emptive gate: danger-tier high context (once per danger tier, zero model tokens)
+  // 1c. Pre-emptive gate: danger-tier high context (once per conversation, zero model tokens)
   if (
     invocationNum === 1 &&
     !bypassBlock &&
     config.dangerContextBlockEnabled !== false &&
     activeMetrics &&
     contextTier >= 2 &&
-    contextTier > Number(conv.lastBlockedTier || 0)
+    Number(conv.lastBlockedTier || 0) < 2
   ) {
     conv.lastBlockedAtMs = nowMs;
     conv.lastBlockedTier = contextTier;
@@ -755,12 +762,37 @@ function main() {
             updatedAtMs: nowMs,
           };
         }
-        if (config.reminderEnabled && promptTokens >= Number(config.reminderMinContextTokens || 0)) {
+        const effectiveStopConfig = resolveAdaptiveThresholds(metrics, config, explicitConfigKeys);
+        const stopContextTier = computeContextTier(metrics, effectiveStopConfig);
+        let instantAlert = null;
+        if (
+          config.reminderEnabled &&
+          stopContextTier >= 2 &&
+          stopContextTier > Number(conv.lastStopDangerNotifiedTier || 0)
+        ) {
+          conv.lastStopDangerNotifiedTier = stopContextTier;
+          instantAlert = {
+            title: `🛑 上下文已达高水位（${formatUsageLabel(promptTokens, usedPct)}）`,
+            body: '建议直接新开会话交接或发送 /compact，避免写完长文后再被拦截。',
+          };
+        }
+        const shouldSchedule =
+          config.reminderEnabled &&
+          (Boolean(instantAlert) || promptTokens >= Number(config.reminderMinContextTokens || 0));
+        if (shouldSchedule) {
           const token = `${nowMs}-${process.pid}`;
           conv.reminderToken = token;
           state.conversations[conversationId] = conv;
           writeJsonAtomic(statePath, state);
-          const pid = scheduleReminder({ statePath, conversationId, token, promptTokens, usedPct, config });
+          const pid = scheduleReminder({
+            statePath,
+            conversationId,
+            token,
+            promptTokens,
+            usedPct,
+            config,
+            instantAlert,
+          });
           if (pid > 0) {
             conv.reminderPid = pid;
             writeJsonAtomic(statePath, state);

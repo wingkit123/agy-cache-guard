@@ -115,9 +115,16 @@ async function main() {
   const usedPct = Number(job.usedPct || 0);
   const preWarnSec = Number(job.preWarnSec || 0);
   const expireSec = Number(job.expireSec || 0);
+  const instantAlert = job.instantAlert && typeof job.instantAlert === 'object' ? job.instantAlert : null;
   const tokLabel = usedPct > 0 && Number.isFinite(usedPct)
     ? `${usedPct.toFixed(1)}% / ${formatTokens(promptTokens)}`
     : formatTokens(promptTokens);
+
+  if (instantAlert?.title && instantAlert?.body) {
+    if (!token || isTokenStillActive(statePath, conversationId, token)) {
+      await sendDesktopNotification(String(instantAlert.title), String(instantAlert.body));
+    }
+  }
 
   const stages = [];
   if (preWarnSec > 0 && (expireSec <= 0 || preWarnSec < expireSec)) {

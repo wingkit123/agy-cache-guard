@@ -259,6 +259,16 @@ function runUnitTests() {
   assert.equal(res.output.terminationBehavior, 'terminate');
   assert.match(res.output.injectSteps[0].errorMessage.userMessage, /高水位拦截/);
 
+  // 12b. Danger-tier hard block fires at most once per conversation (no repeat block on tier 3 after override)
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'c7', invocationNum: 1, lastUserInput: '继续写' },
+    state,
+    metrics: { promptTokens: 410_000, usedPct: 82, cacheHitPct: 90, ttftSec: 6, sessionCostUsd: 2.3 },
+    config: { ...DEFAULT_CONFIG, contextWarnTokens: 250_000, contextDangerTokens: 350_000 },
+    nowMs: base + 470_000,
+  });
+  assert.equal(res.output.terminationBehavior, undefined);
+
   res = evaluatePreInvocation({
     payload: { conversationId: 'c8', invocationNum: 1, lastUserInput: '/compact' },
     state,
@@ -302,10 +312,10 @@ function runUnitTests() {
     { contextLimit: 256_000 },
     { ...DEFAULT_CONFIG, efficiencyMode: 'ultra', adaptiveThresholds: true }
   );
-  assert.equal(u256.contextWarnTokens, 80_000);
-  assert.equal(u256.contextDangerTokens, 120_000);
-  assert.equal(u256.contextWarnPct, 40);
-  assert.equal(u256.contextDangerPct, 60);
+  assert.equal(u256.contextWarnTokens, 130_000);
+  assert.equal(u256.contextDangerTokens, 175_000);
+  assert.equal(u256.contextWarnPct, 55);
+  assert.equal(u256.contextDangerPct, 70);
   assert.equal(u256.modelLockMinTokens, 40_000);
   assert.equal(u256.toolLoopWarnInvocations, 6);
 
@@ -474,6 +484,36 @@ async function runReminderTests() {
     await new Promise((r) => setTimeout(r, 600));
     const linesAfter = readFileSync(notifyLog, 'utf8').trim().split('\n');
     assert.equal(linesAfter.length, 2);
+
+    // Case 3: Stop at danger-tier context immediately emits high-watermark toast once per tier
+    writeFileSync(
+      snapPath,
+      JSON.stringify({
+        updatedAtMs: Date.now(),
+        activeConversation: {
+          cascadeId: 'remDanger',
+          latestPromptTokens: 195_000,
+          usedPct: 76,
+          latestCacheHitPct: 95,
+          latestTtftSec: 3,
+          sessionCostUsd: 0.4,
+        },
+      })
+    );
+    assert.equal(execHook('Stop', JSON.stringify({ conversationId: 'remDanger' })).status, 0);
+    await new Promise((r) => setTimeout(r, 500));
+    const linesDanger = readFileSync(notifyLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(linesDanger.length, 5);
+    assert.match(linesDanger[2].title, /高水位/);
+    assert.match(linesDanger[3].title, /即将过期/);
+    assert.match(linesDanger[4].title, /已过期/);
+
+    // Consecutive Stop at same tier does not duplicate the instant high-watermark toast
+    assert.equal(execHook('Stop', JSON.stringify({ conversationId: 'remDanger' })).status, 0);
+    assert.equal(execHook('PreInvocation', JSON.stringify({ conversationId: 'remDanger', invocationNum: 1 })).status, 0);
+    await new Promise((r) => setTimeout(r, 500));
+    const linesDanger2 = readFileSync(notifyLog, 'utf8').trim().split('\n');
+    assert.equal(linesDanger2.length, 5);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
