@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { evaluatePreInvocation, inferContextLimit, resolveAdaptiveThresholds } from '../scripts/guard.mjs';
+import { detectConversationModel, evaluatePreInvocation, inferContextLimit, resolveAdaptiveThresholds } from '../scripts/guard.mjs';
 import { buildHandoffFromTranscript, renderHandoffMarkdown } from '../scripts/handoff.mjs';
 
 const ROOT_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -109,7 +109,7 @@ function runUnitTests() {
     nowMs: base + 200_000,
   });
   assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /中长对话锁模提示/);
-  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /Hydrogen/);
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /gemini-helium-medium/);
   assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /Neon/);
 
   res = evaluatePreInvocation({
@@ -164,6 +164,8 @@ function runUnitTests() {
   });
   assert.equal(res.output.terminationBehavior, undefined);
   assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /CreateConversation/);
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /"model": "gemini-helium-medium"/);
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /handoff\.mjs.*-c c4/);
 
   // 10. Cold-cache block can be disabled via config (falls back to normal TTL warning, no cold "好" handoff)
   state.conversations.c5 = {
@@ -246,6 +248,7 @@ function runUnitTests() {
   assert.doesNotMatch(c6Msg, /ConversationService\/CreateConversation/);
   assert.match(c6Msg, /do NOT ask the user to reply "好"/);
   assert.match(c6Msg, /prefer opening a fresh session over \/compact/);
+  assert.match(c6Msg, /handoff\.mjs.*-c c6/);
   assert.match(c6Msg, /直接开新对话/);
 
   // 12. Danger-tier context triggers pre-emptive gate, but /compact or handoff input bypasses cleanly
@@ -278,7 +281,7 @@ function runUnitTests() {
   });
   assert.equal(res.output.terminationBehavior, undefined);
 
-  // 13. Same-turn cache-drop + model-lock deduplicates Hydrogen/Neon recommendation
+  // 13. Same-turn cache-drop + model-lock deduplicates model recommendation
   res = evaluatePreInvocation({
     payload: { conversationId: 'c9', invocationNum: 1, lastUserInput: '普通问题' },
     state,
@@ -287,7 +290,7 @@ function runUnitTests() {
     nowMs: base + 420_000,
   });
   const c9Msg = res.output.injectSteps[0].systemMessage.systemMessage;
-  assert.equal((c9Msg.match(/Hydrogen/g) || []).length, 1);
+  assert.equal((c9Msg.match(/gemini-helium-medium/g) || []).length, 1);
 
   // 14. Window-adaptive thresholds (200k / 256k / 512k / 1M) + explicit override precedence
   assert.equal(inferContextLimit({ promptTokens: 128_000, usedPct: 50 }), 256_000);
@@ -589,12 +592,57 @@ function runHandoffTests() {
     assert.equal(cliRes.status, 0);
     assert.equal(existsSync(outPath), true);
     assert.match(readFileSync(outPath, 'utf8'), /Refactor cache-guard thresholds/);
+
+    // Verify detectConversationModel reads latest model from transcript.jsonl
+    assert.equal(detectConversationModel('conv-test-1', transcriptPath), 'gemini-4-neon-medium');
+    assert.equal(detectConversationModel('missing-conv', join(dir, 'nope.jsonl')), '');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
 runHandoffTests();
+
+function runHandoffModelInheritanceTests() {
+  const base = 1_700_000_000_000;
+  const state = { conversations: {} };
+
+  // When currentModel is provided, CreateConversation directive inherits it and persists conv.lastModel
+  let res = evaluatePreInvocation({
+    payload: { conversationId: 'inherit1', invocationNum: 1 },
+    state,
+    metrics: { promptTokens: 160_000, usedPct: 60, cacheHitPct: 95, ttftSec: 4, sessionCostUsd: 0.9 },
+    config: { ...DEFAULT_CONFIG, dangerContextBlockEnabled: false },
+    nowMs: base,
+    currentModel: 'gemini-carbon-high',
+  });
+  assert.equal(state.conversations.inherit1.lastModel, 'gemini-carbon-high');
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /"model": "gemini-carbon-high"/);
+
+  // Subsequent turn without currentModel reuses persisted conv.lastModel
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'inherit1', invocationNum: 1 },
+    state,
+    metrics: { promptTokens: 195_000, usedPct: 72, cacheHitPct: 95, ttftSec: 4, sessionCostUsd: 1.1 },
+    config: { ...DEFAULT_CONFIG, dangerContextBlockEnabled: false },
+    nowMs: base + 10_000,
+  });
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /"model": "gemini-carbon-high"/);
+
+  // Low-hit block message also includes the detected model
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'inheritBlock', invocationNum: 1, lastUserInput: '继续' },
+    state,
+    metrics: { promptTokens: 200_000, usedPct: 50, cacheHitPct: 0, ttftSec: 5, sessionCostUsd: 1.5 },
+    config: DEFAULT_CONFIG,
+    nowMs: base + 20_000,
+    currentModel: 'gemini-helium-medium',
+  });
+  assert.equal(res.output.terminationBehavior, 'terminate');
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /gemini-helium-medium/);
+}
+
+runHandoffModelInheritanceTests();
 
 function runModeCliTests() {
   const dir = mkdtempSync(join(tmpdir(), 'cache-guard-mode-'));

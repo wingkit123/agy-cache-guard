@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -17,6 +17,7 @@ const DEFAULTS = {
   cacheDropCooldownTurns: 2,
   modelLockHintEnabled: true,
   modelLockMinTokens: 50_000,
+  defaultHandoffModel: 'gemini-helium-medium',
   coldCompactBlockEnabled: true,
   coldCompactBlockPct: 25,
   coldCompactBlockIdleSec: 5400,
@@ -87,6 +88,63 @@ function resolveSnapshotCandidates(transcriptPath) {
     if (!candidates.includes(p)) candidates.push(p);
   }
   return candidates;
+}
+
+function resolveTranscriptPath(conversationId, transcriptPath) {
+  if (transcriptPath && existsSync(transcriptPath)) {
+    return transcriptPath;
+  }
+  if (!conversationId) return '';
+  const geminiBase = String(process.env.ANTIGRAVITY_GEMINI_DIR || '').trim() || join(homedir(), '.gemini');
+  for (const dir of ['antigravity', 'antigravity-cli', 'antigravity-ide', 'antigravity-idea']) {
+    const p = join(geminiBase, dir, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+    if (existsSync(p)) return p;
+  }
+  return '';
+}
+
+/**
+ * Reads the tail of a conversation transcript to detect its most recently used model ID.
+ */
+export function detectConversationModel(conversationId, transcriptPath) {
+  const target = resolveTranscriptPath(conversationId, transcriptPath);
+  if (!target) return '';
+  let fd;
+  try {
+    const size = statSync(target).size;
+    if (size <= 0) return '';
+    const maxBytes = 128 * 1024;
+    const start = Math.max(0, size - maxBytes);
+    const len = size - start;
+    const buf = Buffer.allocUnsafe(len);
+    fd = openSync(target, 'r');
+    const bytesRead = readSync(fd, buf, 0, len, start);
+    const text = buf.subarray(0, bytesRead).toString('utf8');
+    const lines = text.split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i].trim();
+      if (!line || !line.includes('"model"')) continue;
+      try {
+        const obj = JSON.parse(line);
+        if (typeof obj?.model === 'string' && obj.model.trim()) {
+          return obj.model.trim();
+        }
+      } catch {
+        // Ignore truncated first line when reading from an offset.
+      }
+    }
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+  return '';
 }
 
 function loadActiveConversationMetrics(conversationId, transcriptPath, maxAgeMs, nowMs) {
@@ -363,6 +421,7 @@ export function evaluatePreInvocation({
   config,
   nowMs,
   explicitConfigKeys,
+  currentModel = '',
 }) {
   const conversationId = String(payload?.conversationId || '').trim();
   if (!conversationId) return { output: {}, stateChanged: false };
@@ -381,6 +440,13 @@ export function evaluatePreInvocation({
     lastToolLoopWarnInvocation: 0,
     modelLockWarned: false,
   };
+
+  if (typeof currentModel === 'string' && currentModel.trim()) {
+    conv.lastModel = currentModel.trim();
+  }
+  const handoffModel =
+    String(conv.lastModel || '').trim() ||
+    String(config.defaultHandoffModel || DEFAULTS.defaultHandoffModel).trim();
 
   if (metrics && Number(metrics.promptTokens || 0) > 0) {
     conv.lastMetrics = {
@@ -506,7 +572,7 @@ export function evaluatePreInvocation({
     state.conversations[conversationId] = conv;
     return {
       output: buildBlockOutput(
-        `🛑 [cache-guard 低命中拦截] 上下文已达 **${usageLabel}**，但上步缓存命中率跌至 **${cacheHitPct}%**（常见于停顿过久缓存过期/切模型/切思考深度/主会话读图打穿缓存）。继续发送将按高价冷重读。\n建议操作（二选一）：\n1. **新开会话零 Token 交接（推荐）**：勿让本会话多跑一轮，打开本地终端运行以下命令提取摘要，再粘贴到新会话（新会话建议锁定单模型）：\n   \`${formatHandoffCommand(conversationId)}\`\n2. **强行继续**：${overrideWindowSec} 秒内再发一次即可放行（将按冷重读计费）。`
+        `🛑 [cache-guard 低命中拦截] 上下文已达 **${usageLabel}**，但上步缓存命中率跌至 **${cacheHitPct}%**（常见于停顿过久缓存过期/切模型/切思考深度/主会话读图打穿缓存）。继续发送将按高价冷重读。\n建议操作（二选一）：\n1. **新开会话零 Token 交接（推荐）**：勿让本会话多跑一轮，打开本地终端运行以下命令提取摘要，再粘贴到新会话（新会话建议锁定单模型：\`${handoffModel}\`）：\n   \`${formatHandoffCommand(conversationId)}\`\n2. **强行继续**：${overrideWindowSec} 秒内再发一次即可放行（将按冷重读计费）。`
       ),
       stateChanged: true,
     };
@@ -577,7 +643,7 @@ export function evaluatePreInvocation({
     conv.lastCacheDropTurn = conv.turnCount;
     cacheDropAlertAdded = true;
     alerts.push(
-      `⚠️ **缓存命中率偏低（${cacheHitPct}%）**：\`${usageLabel}\` 下命中率跌破 \`${config.cacheHitLowPct}%\`（常见于停顿过久、Orchestrator 切模型、改思考深度或主会话读图；中长对话建议锁单模型：常规→Hydrogen，复杂→Neon）。`
+      `⚠️ **缓存命中率偏低（${cacheHitPct}%）**：\`${usageLabel}\` 下命中率跌破 \`${config.cacheHitLowPct}%\`（常见于停顿过久、Orchestrator 切模型、改思考深度或主会话读图；中长对话建议锁单模型：当前/默认→\`${handoffModel}\`，复杂架构可按需用 Neon/Carbon）。`
     );
   }
 
@@ -595,8 +661,8 @@ export function evaluatePreInvocation({
     if (!cacheDropAlertAdded) {
       alerts.push(
         contextAlertAdded
-          ? `🎯 **锁模与降档提示**：已超 \`${formatTokens(modelLockMinTokens)}\`，建议锁单模型（常规/改样式→新开 Hydrogen，复杂架构→Neon 定案落盘后切 Hydrogen 执行；git push/跑命令等杂活交本地终端）且勿中途改思考深度。`
-          : `🎯 **中长对话锁模提示（\`${usageLabel}\`）**：已达 \`${formatTokens(modelLockMinTokens)}\`，跨模型切换打穿缓存成本高于模型差价。常规/明确修改→新开 Hydrogen；复杂架构→Neon 定案落盘后切 Hydrogen 执行（勿中途改思考深度，纯命令行杂活交本地终端）。`
+          ? `🎯 **锁模与降档提示**：已超 \`${formatTokens(modelLockMinTokens)}\`，建议锁单模型（默认/新开→\`${handoffModel}\`，复杂架构→Neon/Carbon 定案落盘后切 \`${handoffModel}\` 执行；git push/跑命令等杂活交本地终端）且勿中途改思考深度。`
+          : `🎯 **中长对话锁模提示（\`${usageLabel}\`）**：已达 \`${formatTokens(modelLockMinTokens)}\`，跨模型切换打穿缓存成本高于模型差价。常规/明确修改→新开 \`${handoffModel}\`；复杂架构→Neon/Carbon 定案落盘后切 \`${handoffModel}\` 执行（勿中途改思考深度，纯命令行杂活交本地终端）。`
       );
     }
   }
@@ -633,11 +699,12 @@ export function evaluatePreInvocation({
     extras.push(`会话累计 $${activeMetrics.sessionCostUsd.toFixed(2)}`);
   }
   const footer = extras.length > 0 ? ` (${extras.join(' · ')})` : '';
+  const handoffCmd = formatHandoffCommand(conversationId);
   let handoffDirective = '';
   if (suggestAutoHandoff) {
     handoffDirective = cacheIsCold
-      ? ` Cache is cold—do NOT ask the user to reply "好" for an extra summary turn, and prefer opening a fresh session over /compact (cold /compact still pays full uncached read + summary output; /compact is best used while cache is still warm).`
-      : ` Also ask the user at the end of your reply whether they want you to summarize current progress and automatically start a fresh handoff conversation via ConversationService/CreateConversation (so they only need to reply "好").`;
+      ? ` Cache is cold—do NOT ask the user to reply "好" for an extra summary turn, and prefer opening a fresh session over /compact (cold /compact still pays full uncached read + summary output; /compact is best used while cache is still warm). Also include this copy-pasteable zero-token handoff command at the end of your reply so they can run it directly in a local terminal and paste the summary into a new session: \`${handoffCmd}\`.`
+      : ` Also ask the user at the end of your reply whether they want you to summarize current progress and automatically start a fresh handoff conversation via ConversationService/CreateConversation (passing "model": "${handoffModel}" to match the current conversation, so they only need to reply "好"). Immediately below that "只需回复「好」" line, include this copy-pasteable zero-token handoff command so they can choose (warm cache → reply "好" for auto handoff; cold cache → copy and run this command in a local terminal, then paste the summary into a new session): \`${handoffCmd}\`.`;
   }
   const summary = `[cache-guard] ${alerts.join(' | ')}${footer} — Surface this brief alert to the user at the top of your reply.${handoffDirective}`;
 
@@ -820,6 +887,7 @@ function main() {
       config.maxSnapshotAgeMs,
       nowMs
     );
+    const currentModel = detectConversationModel(conversationId, payload?.transcriptPath);
     const { output, stateChanged } = evaluatePreInvocation({
       payload,
       state,
@@ -827,6 +895,7 @@ function main() {
       config,
       nowMs,
       explicitConfigKeys,
+      currentModel,
     });
     if (stateChanged) {
       writeJsonAtomic(statePath, state);

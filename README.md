@@ -10,7 +10,7 @@ A zero-intrusion lifecycle hook plugin for **Google Antigravity** (`agy` CLI / D
 - **Minimal overhead**: Injects a concise `systemMessage` notice only when a threshold triggers (silent `{}` on normal turns), avoiding `systemMessage.metadata` which triggers a proto map panic in current Antigravity builds.
 - **Fail-open safety**: Any missing file, parse failure, or I/O error outputs `{}` immediately with exit code `0`.
 - **Three built-in guards (with turn-level deduplication)**:
-  1. **Cache TTL Idle Alert**: Warns at the start of a new user turn when idle time since the last turn end is `>= 55s` and context is `>= 30k` tokens.
+  1. **Cache TTL Idle Alert**: Warns at the start of a new user turn when idle time since the last turn end is `>= 1800s` (default `ttlWarnSec`) and context is `>= 30k` tokens.
   2. **Context Threshold Alert**: Tiered warning at `120k` tokens (or `60%` window) and strong warning at `150k` tokens (or `75%` window), repeating only every `+30k` growth thereafter.
   3. **Cache Hit Drop Alert**: Warns when context is `>= 30k` tokens and the latest step cache hit rate drops below `30%` (2-turn cooldown).
 
@@ -53,10 +53,11 @@ Open a **new session** in Antigravity (or check **Customizations -> Installed ->
 
 | Setting | `balanced` (default) | `ultra` (max efficiency) |
 | :--- | :--- | :--- |
-| Context warn / danger % | `60%` / `75%` | `40%` / `60%` |
-| 200k window warn / danger | `120k` / `150k` | `75k` / `110k` |
+| Context warn / danger % | `60%` / `75%` | `55%` / `70%` |
+| 200k window warn / danger | `120k` / `150k` | `100k` / `140k` |
 | Single-model lock hint | `50k` | `40k` |
-| Cold/low-hit hard block | `100k–150k+` | `60k–80k+` |
+| Cold/low-hit hard block | `100k–160k` | `60k–90k` |
+| Cold-cache block idle | `5400s` (90m) | `240s` (4m) |
 | Serial tool-loop guard | Step `8` (`>= 80k`) | Step `6` (`>= 50k`) |
 
 ### Switch Mode Anytime (1 Command)
@@ -85,21 +86,21 @@ CACHE_GUARD_MODE=ultra curl -fsSL https://raw.githubusercontent.com/wingkit123/a
 
 ## Configuration (Optional)
 
-Default thresholds work out of the box. To override any threshold, create `config.json` inside the plugin's `PLUGIN_DATA` directory (by default `~/.gemini/antigravity/plugin_data/cache-guard/config.json`):
+Default thresholds work out of the box. Only add the specific keys you want to override in `config.json` inside the plugin's `PLUGIN_DATA` directory (by default `~/.gemini/antigravity/plugin_data/cache-guard/config.json`) — any explicit key in `config.json` overrides both `efficiencyMode` presets and window-adaptive tiers:
 
 ```json
 {
-  "efficiencyMode": "balanced",
+  "efficiencyMode": "ultra"
+}
+```
+
+Example explicit override (overrides the preset for those keys):
+
+```json
+{
   "ttlWarnSec": 1800,
-  "ttlMinContextTokens": 30000,
   "contextWarnTokens": 120000,
-  "contextDangerTokens": 150000,
-  "contextRepeatStepTokens": 30000,
-  "contextWarnPct": 60,
-  "contextDangerPct": 75,
-  "cacheHitLowPct": 30,
-  "cacheDropMinTokens": 30000,
-  "cacheDropCooldownTurns": 2
+  "contextDangerTokens": 150000
 }
 ```
 

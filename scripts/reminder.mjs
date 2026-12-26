@@ -35,7 +35,9 @@ function isTokenStillActive(statePath, conversationId, token) {
   }
 }
 
-function sendDesktopNotification(title, body) {
+const DEFAULT_TOAST_EXPIRE_SEC = 1800;
+
+function sendDesktopNotification(title, body, { toastExpireSec = DEFAULT_TOAST_EXPIRE_SEC } = {}) {
   return new Promise((resolve) => {
     const testLog = String(process.env.CACHE_GUARD_TEST_NOTIFY_LOG || '').trim();
     if (testLog) {
@@ -49,16 +51,25 @@ function sendDesktopNotification(title, body) {
     }
 
     if (process.platform === 'win32') {
+      const safeToastExpireSec = Number.isFinite(Number(toastExpireSec))
+        ? Math.round(Number(toastExpireSec))
+        : 0;
       const xmlText = `<toast><visual><binding template="ToastText02"><text id="1">${escapeXml(title)}</text><text id="2">${escapeXml(body)}</text></binding></visual></toast>`;
-      const psScript = [
+      const psLines = [
         '[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null',
         '[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null',
         '$xml = New-Object Windows.Data.Xml.Dom.XmlDocument',
         `$xml.LoadXml('${xmlText.replace(/'/g, "''")}')`,
         '$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)',
+      ];
+      if (safeToastExpireSec > 0) {
+        psLines.push(`$toast.ExpirationTime = [System.DateTimeOffset]::Now.AddSeconds(${safeToastExpireSec})`);
+      }
+      psLines.push(
         "$appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'",
-        '[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)',
-      ].join('\n');
+        '[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)'
+      );
+      const psScript = psLines.join('\n');
       const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
       execFile(
         'powershell.exe',
@@ -115,6 +126,7 @@ async function main() {
   const usedPct = Number(job.usedPct || 0);
   const preWarnSec = Number(job.preWarnSec || 0);
   const expireSec = Number(job.expireSec || 0);
+  const toastExpireSec = job.toastExpireSec ?? DEFAULT_TOAST_EXPIRE_SEC;
   const instantAlert = job.instantAlert && typeof job.instantAlert === 'object' ? job.instantAlert : null;
   const tokLabel = usedPct > 0 && Number.isFinite(usedPct)
     ? `${usedPct.toFixed(1)}% / ${formatTokens(promptTokens)}`
@@ -122,7 +134,7 @@ async function main() {
 
   if (instantAlert?.title && instantAlert?.body) {
     if (!token || isTokenStillActive(statePath, conversationId, token)) {
-      await sendDesktopNotification(String(instantAlert.title), String(instantAlert.body));
+      await sendDesktopNotification(String(instantAlert.title), String(instantAlert.body), { toastExpireSec });
     }
   }
 
@@ -152,7 +164,7 @@ async function main() {
     if (!isTokenStillActive(statePath, conversationId, token)) {
       return;
     }
-    await sendDesktopNotification(stage.title, stage.body);
+    await sendDesktopNotification(stage.title, stage.body, { toastExpireSec });
   }
 }
 
