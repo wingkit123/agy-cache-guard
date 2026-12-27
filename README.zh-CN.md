@@ -54,10 +54,11 @@ git clone https://github.com/wingkit123/agy-cache-guard.git "$env:USERPROFILE\.g
 
 | 指标 | `balanced`（默认） | `ultra`（极致省流） |
 | :--- | :--- | :--- |
-| 上下文预警 / 危险比例 | `60%` / `75%` | `40%` / `60%` |
-| 200k 窗口预警 / 危险线 | `120k` / `150k` | `75k` / `110k` |
+| 上下文预警 / 危险比例 | `60%` / `75%` | `55%` / `70%` |
+| 200k 窗口预警 / 危险线 | `120k` / `150k` | `100k` / `140k` |
 | 单模型锁定 / 降档提示 | `50k` | `40k` |
-| 低命中率硬拦截门槛 | `100k–150k+` | `60k–80k+` |
+| 低命中率硬拦截门槛 | `100k–160k` | `60k–90k` |
+| 冷缓存硬拦截空闲阈值 | `5400s`（90 分钟） | `240s`（4 分钟） |
 | 工具连续空转警告 | 第 `8` 步（`>= 80k`） | 第 `6` 步（`>= 50k`） |
 
 ### 一键切换模式（保留其他自定义配置）
@@ -82,21 +83,21 @@ $env:CACHE_GUARD_MODE = "ultra"; irm https://raw.githubusercontent.com/wingkit12
 
 ## 自定义阈值（可选）
 
-插件开箱即用。如需微调触发阈值，可在 `PLUGIN_DATA` 目录（默认 `~/.gemini/antigravity/plugin_data/cache-guard/config.json`）新建 `config.json` 覆盖对应字段：
+插件开箱即用。仅在需要覆盖某一项阈值时，才在 `PLUGIN_DATA` 目录（默认 `~/.gemini/antigravity/plugin_data/cache-guard/config.json`）新建 `config.json` 并写入对应字段——**显式写入的字段会覆盖 `efficiencyMode` 预设及窗口自适应档位**：
 
 ```json
 {
-  "efficiencyMode": "balanced",
+  "efficiencyMode": "ultra"
+}
+```
+
+如需单独覆盖指定阈值：
+
+```json
+{
   "ttlWarnSec": 1800,
-  "ttlMinContextTokens": 30000,
   "contextWarnTokens": 120000,
-  "contextDangerTokens": 150000,
-  "contextRepeatStepTokens": 30000,
-  "contextWarnPct": 60,
-  "contextDangerPct": 75,
-  "cacheHitLowPct": 30,
-  "cacheDropMinTokens": 30000,
-  "cacheDropCooldownTurns": 2
+  "contextDangerTokens": 150000
 }
 ```
 
