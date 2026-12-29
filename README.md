@@ -9,10 +9,11 @@ A zero-intrusion lifecycle hook plugin for **Google Antigravity** (`agy` CLI / D
 - **Zero modification to `usage-monitor`**: Only reads `cli-status-snapshot.json` under Antigravity's persisted `sidecar_data/usage-monitor/panel/data/` directory, so `usage-monitor` updates never overwrite your setup.
 - **Minimal overhead**: Injects a concise `systemMessage` notice only when a threshold triggers (silent `{}` on normal turns), avoiding `systemMessage.metadata` which triggers a proto map panic in current Antigravity builds.
 - **Fail-open safety**: Any missing file, parse failure, or I/O error outputs `{}` immediately with exit code `0`.
-- **Three built-in guards (with turn-level deduplication)**:
+- **Four built-in guards (with turn-level deduplication)**:
   1. **Cache TTL Idle Alert**: Warns at the start of a new user turn when idle time since the last turn end is `>= 1800s` (default `ttlWarnSec`) and context is `>= 30k` tokens.
   2. **Context Threshold Alert**: Tiered warning at `120k` tokens (or `60%` window) and strong warning at `150k` tokens (or `75%` window), repeating only every `+30k` growth thereafter.
   3. **Cache Hit Drop Alert**: Warns when context is `>= 30k` tokens and the latest step cache hit rate drops below `30%` (2-turn cooldown).
+  4. **Low-Tier Model Upgrade Guard (tiered)**: Soft non-blocking hint once per session at step `6` or `>= 50k` tokens (with `>= 4` steps) — plus early-turn heavy-task hints — and hard block fallback only at step `12` or `>= 100k` tokens (with `>= 8` steps). Skipped in Orchestrator planner+executor mode.
 
 ## Requirements
 

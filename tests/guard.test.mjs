@@ -4,7 +4,16 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { detectConversationModel, evaluatePreInvocation, inferContextLimit, resolveAdaptiveThresholds } from '../scripts/guard.mjs';
+import {
+  detectConversationModel,
+  detectConversationModels,
+  evaluatePreInvocation,
+  inferContextLimit,
+  isHeavyTaskPrompt,
+  isLowTierModel,
+  isOrchestratorModels,
+  resolveAdaptiveThresholds,
+} from '../scripts/guard.mjs';
 import { buildHandoffFromTranscript, renderHandoffMarkdown } from '../scripts/handoff.mjs';
 
 const ROOT_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -765,4 +774,229 @@ function runUltraIdleAndStaleMetricsTests() {
 }
 
 runUltraIdleAndStaleMetricsTests();
+
+function runModelUpgradeGuardTests() {
+  const base = 1_700_000_000_000;
+  const state = { conversations: {} };
+
+  // Model classification
+  assert.equal(isLowTierModel('gemini-helium-medium'), true);
+  assert.equal(isLowTierModel('gemini-hydrogen-low'), true);
+  assert.equal(isLowTierModel('gemini-flash'), true);
+  assert.equal(isLowTierModel('gemini-4-neon-medium'), false);
+  assert.equal(isLowTierModel('gemini-carbon-high'), false);
+  assert.equal(isLowTierModel('claude-opus-4'), false);
+  assert.equal(isLowTierModel(''), false);
+
+  // Orchestrator detection
+  assert.equal(isOrchestratorModels(['claude-opus-5-5-medium', 'gemini-helium-medium']), true);
+  assert.equal(isOrchestratorModels(['orchestrator-neon']), true);
+  assert.equal(isOrchestratorModels(['gemini-helium-medium']), false);
+  assert.equal(isOrchestratorModels(['claude-opus-5-5-medium']), false);
+
+  // Heavy-task prompt detection
+  assert.equal(isHeavyTaskPrompt('帮我做一次跨模块大重构和状态机排查'), true);
+  assert.equal(isHeavyTaskPrompt('Run a security audit and concurrency review'), true);
+  assert.equal(isHeavyTaskPrompt('帮我把按钮颜色改成蓝色'), false);
+  assert.equal(isHeavyTaskPrompt('# Session Handoff\n## Original Goal\n架构设计'), false);
+
+  // 1. Early-turn heavy-task hint fires once for low-tier model
+  let res = evaluatePreInvocation({
+    payload: { conversationId: 'upg1', invocationNum: 1, lastUserInput: '帮我做跨模块架构设计并拆解任务批量派 worker' },
+    state,
+    metrics: { promptTokens: 12_000, usedPct: 5, cacheHitPct: 80, ttftSec: 2, sessionCostUsd: 0.01 },
+    config: DEFAULT_CONFIG,
+    nowMs: base,
+    currentModel: 'gemini-helium-medium',
+  });
+  assert.equal(res.output.terminationBehavior, undefined);
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /主脑升档提示/);
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /gemini-4-neon-medium/);
+
+  // Does not repeat on turn 2
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'upg1', invocationNum: 1, lastUserInput: '继续安全审计' },
+    state,
+    metrics: { promptTokens: 15_000, usedPct: 6, cacheHitPct: 90, ttftSec: 2, sessionCostUsd: 0.02 },
+    config: DEFAULT_CONFIG,
+    nowMs: base + 10_000,
+    currentModel: 'gemini-helium-medium',
+  });
+  assert.deepEqual(res.output, {});
+
+  // 2. High-tier model never gets upgrade hint or runaway block
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'upg2', invocationNum: 1, lastUserInput: '帮我做跨模块架构设计' },
+    state,
+    metrics: { promptTokens: 12_000, usedPct: 5, cacheHitPct: 80, ttftSec: 2, sessionCostUsd: 0.05 },
+    config: DEFAULT_CONFIG,
+    nowMs: base,
+    currentModel: 'gemini-4-neon-medium',
+  });
+  assert.deepEqual(res.output, {});
+
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'upg2', invocationNum: 7, lastUserInput: '继续' },
+    state,
+    metrics: { promptTokens: 60_000, usedPct: 24, cacheHitPct: 90, ttftSec: 2, sessionCostUsd: 0.1 },
+    config: DEFAULT_CONFIG,
+    nowMs: base + 10_000,
+    currentModel: 'gemini-4-neon-medium',
+  });
+  assert.deepEqual(res.output, {});
+
+  // 3. Dynamic runaway soft-warns standalone low-tier model at >=6 invocations, once per conversation
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'upg3', invocationNum: 6, lastUserInput: '继续查 bug' },
+    state,
+    metrics: { promptTokens: 25_000, usedPct: 10, cacheHitPct: 85, ttftSec: 2, sessionCostUsd: 0.04 },
+    config: DEFAULT_CONFIG,
+    nowMs: base,
+    currentModel: 'gemini-helium-medium',
+  });
+  assert.equal(res.output.terminationBehavior, undefined);
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /主脑升档提示/);
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /gemini-4-neon-medium/);
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /handoff\.mjs/);
+
+  // Does not repeat soft warning on next step
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'upg3', invocationNum: 7, lastUserInput: '继续查 bug' },
+    state,
+    metrics: { promptTokens: 28_000, usedPct: 11, cacheHitPct: 85, ttftSec: 2, sessionCostUsd: 0.05 },
+    config: DEFAULT_CONFIG,
+    nowMs: base + 5_000,
+    currentModel: 'gemini-helium-medium',
+  });
+  assert.deepEqual(res.output, {});
+
+  // Escalates to hard block only at high runaway invocation count (>=12), once per conversation
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'upg3', invocationNum: 12, lastUserInput: '继续查 bug' },
+    state,
+    metrics: { promptTokens: 32_000, usedPct: 13, cacheHitPct: 85, ttftSec: 2, sessionCostUsd: 0.06 },
+    config: DEFAULT_CONFIG,
+    nowMs: base + 10_000,
+    currentModel: 'gemini-helium-medium',
+  });
+  assert.equal(res.output.terminationBehavior, 'terminate');
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /升档拦截/);
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /gemini-4-neon-medium/);
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /handoff\.mjs/);
+
+  // Override / subsequent step passes through and never re-blocks in same conversation
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'upg3', invocationNum: 13, lastUserInput: '继续查 bug' },
+    state,
+    metrics: { promptTokens: 34_000, usedPct: 14, cacheHitPct: 85, ttftSec: 2, sessionCostUsd: 0.07 },
+    config: DEFAULT_CONFIG,
+    nowMs: base + 15_000,
+    currentModel: 'gemini-helium-medium',
+  });
+  assert.deepEqual(res.output, {});
+
+  // 4. Context >= 50k with >= 4 invocations triggers soft warning (non-blocking) for standalone low-tier
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'upg4', invocationNum: 4, lastUserInput: '继续改' },
+    state,
+    metrics: { promptTokens: 55_000, usedPct: 22, cacheHitPct: 90, ttftSec: 2, sessionCostUsd: 0.08 },
+    config: DEFAULT_CONFIG,
+    nowMs: base,
+    currentModel: 'gemini-hydrogen-medium',
+  });
+  assert.equal(res.output.terminationBehavior, undefined);
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /55\.0k/);
+  assert.match(res.output.injectSteps[0].systemMessage.systemMessage, /主脑升档提示/);
+
+  // 5. High context (>=100k) with >= 8 invocations escalates to hard block for standalone low-tier
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'upg4', invocationNum: 8, lastUserInput: '继续改' },
+    state,
+    metrics: { promptTokens: 105_000, usedPct: 42, cacheHitPct: 90, ttftSec: 2, sessionCostUsd: 0.14 },
+    config: DEFAULT_CONFIG,
+    nowMs: base + 10_000,
+    currentModel: 'gemini-hydrogen-medium',
+  });
+  assert.equal(res.output.terminationBehavior, 'terminate');
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /105\.0k/);
+  assert.match(res.output.injectSteps[0].errorMessage.userMessage, /升档拦截/);
+}
+
+function runOrchestratorExecutorTests() {
+  const base = 1_700_000_000_000;
+  const state = { conversations: {} };
+
+  // 1. Executor in Orchestrator mode is NEVER blocked by modelUpgradeGuard, coldCompactBlock, cacheDropBlock, or dangerContextBlock
+  state.conversations.orch1 = {
+    turnCount: 3,
+    lastSeenAtMs: base,
+    lastTurnEndAtMs: base,
+    lastActiveAtMs: base,
+    lastContextWarnTier: 0,
+    lastBlockedTier: 0,
+    lastBlockedAtMs: 0,
+    lastCacheDropTurn: -999,
+    lastCacheDropBlockTurn: -999,
+    modelLockWarned: true,
+    seenModels: ['claude-opus-5-5-medium', 'gemini-helium-medium'],
+  };
+  let res = evaluatePreInvocation({
+    payload: { conversationId: 'orch1', invocationNum: 4, lastUserInput: '继续' },
+    state,
+    metrics: { promptTokens: 102_000, usedPct: 40, cacheHitPct: 10, ttftSec: 2, sessionCostUsd: 1.5 },
+    config: DEFAULT_CONFIG,
+    nowMs: base + 120_000,
+    currentModel: 'gemini-helium-medium',
+    recentModels: ['claude-opus-5-5-medium', 'gemini-helium-medium'],
+  });
+  assert.equal(res.output.terminationBehavior, undefined);
+
+  // Even at invocation 1 with danger-tier context + cold idle + 0% cache hit, executor runs uninterrupted
+  state.conversations.orch1.lastTurnEndAtMs = base;
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'orch1', invocationNum: 1, lastUserInput: '继续执行' },
+    state,
+    metrics: { promptTokens: 190_000, usedPct: 76, cacheHitPct: 0, ttftSec: 3, sessionCostUsd: 2.0 },
+    config: DEFAULT_CONFIG,
+    nowMs: base + 600_000,
+    currentModel: 'gemini-helium-medium',
+    recentModels: ['claude-opus-5-5-medium', 'gemini-helium-medium'],
+  });
+  assert.equal(res.output.terminationBehavior, undefined);
+
+  // 2. Planner turn switching back from executor in Orchestrator mode is NOT blocked by cacheDropBlock
+  res = evaluatePreInvocation({
+    payload: { conversationId: 'orch2', invocationNum: 1, lastUserInput: '优化 LinkedIn' },
+    state,
+    metrics: { promptTokens: 145_000, usedPct: 58, cacheHitPct: 25.1, ttftSec: 3, sessionCostUsd: 1.2 },
+    config: { ...DEFAULT_CONFIG, cacheDropBlockMinTokens: 100_000 },
+    nowMs: base + 10_000,
+    currentModel: 'claude-opus-5-5-medium',
+    recentModels: ['claude-opus-5-5-medium', 'gemini-helium-medium'],
+  });
+  assert.equal(res.output.terminationBehavior, undefined);
+
+  // 3. detectConversationModels extracts distinct chronological models from transcript
+  const tmpDir = mkdtempSync(join(tmpdir(), 'cg-orch-'));
+  try {
+    const txPath = join(tmpDir, 'transcript.jsonl');
+    writeFileSync(
+      txPath,
+      [
+        JSON.stringify({ model: 'claude-opus-5-5-medium' }),
+        JSON.stringify({ model: 'gemini-helium-medium' }),
+        JSON.stringify({ model: 'gemini-helium-medium' }),
+        JSON.stringify({ model: 'claude-opus-5-5-medium' }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    assert.deepEqual(detectConversationModels('t1', txPath), ['gemini-helium-medium', 'claude-opus-5-5-medium']);
+    assert.equal(detectConversationModel('t1', txPath), 'claude-opus-5-5-medium');
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+runModelUpgradeGuardTests();
+runOrchestratorExecutorTests();
 console.log('cache-guard tests passed.');

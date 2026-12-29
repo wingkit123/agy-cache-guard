@@ -18,6 +18,13 @@ const DEFAULTS = {
   modelLockHintEnabled: true,
   modelLockMinTokens: 50_000,
   defaultHandoffModel: 'gemini-helium-medium',
+  modelUpgradeGuardEnabled: true,
+  modelUpgradeTarget: 'gemini-4-neon-medium',
+  modelUpgradeMaxTurn: 2,
+  modelUpgradeWarnInvocations: 6,
+  modelUpgradeMinTokens: 50_000,
+  modelUpgradeBlockInvocations: 12,
+  modelUpgradeBlockMinTokens: 100_000,
   coldCompactBlockEnabled: true,
   coldCompactBlockPct: 25,
   coldCompactBlockIdleSec: 5400,
@@ -107,13 +114,21 @@ function resolveTranscriptPath(conversationId, transcriptPath) {
  * Reads the tail of a conversation transcript to detect its most recently used model ID.
  */
 export function detectConversationModel(conversationId, transcriptPath) {
+  const models = detectConversationModels(conversationId, transcriptPath);
+  return models.length > 0 ? models[models.length - 1] : '';
+}
+
+/**
+ * Reads the tail of a conversation transcript to detect unique model IDs in chronological order.
+ */
+export function detectConversationModels(conversationId, transcriptPath) {
   const target = resolveTranscriptPath(conversationId, transcriptPath);
-  if (!target) return '';
+  if (!target) return [];
   let fd;
   try {
     const size = statSync(target).size;
-    if (size <= 0) return '';
-    const maxBytes = 128 * 1024;
+    if (size <= 0) return [];
+    const maxBytes = 256 * 1024;
     const start = Math.max(0, size - maxBytes);
     const len = size - start;
     const buf = Buffer.allocUnsafe(len);
@@ -121,20 +136,25 @@ export function detectConversationModel(conversationId, transcriptPath) {
     const bytesRead = readSync(fd, buf, 0, len, start);
     const text = buf.subarray(0, bytesRead).toString('utf8');
     const lines = text.split(/\r?\n/);
-    for (let i = lines.length - 1; i >= 0; i--) {
+    const seen = [];
+    for (let i = 0; i < lines.length; i++) {
       const line = lines[i].trim();
       if (!line || !line.includes('"model"')) continue;
       try {
         const obj = JSON.parse(line);
         if (typeof obj?.model === 'string' && obj.model.trim()) {
-          return obj.model.trim();
+          const m = obj.model.trim();
+          const idx = seen.indexOf(m);
+          if (idx !== -1) seen.splice(idx, 1);
+          seen.push(m);
         }
       } catch {
         // Ignore truncated first line when reading from an offset.
       }
     }
+    return seen;
   } catch {
-    return '';
+    return [];
   } finally {
     if (fd !== undefined) {
       try {
@@ -144,7 +164,6 @@ export function detectConversationModel(conversationId, transcriptPath) {
       }
     }
   }
-  return '';
 }
 
 function loadActiveConversationMetrics(conversationId, transcriptPath, maxAgeMs, nowMs) {
@@ -262,6 +281,47 @@ function isHandoffOrCompactInput(lastUserInput) {
   const text = String(lastUserInput || '').trim();
   if (!text) return false;
   return /^\/compact\b/i.test(text) || /(总结|交接|新开|handoff|compact)/i.test(text);
+}
+
+/**
+ * Returns true for lower-tier models eligible for heavy-task upgrade prompts.
+ */
+export function isLowTierModel(modelId) {
+  const m = String(modelId || '').trim().toLowerCase();
+  if (!m) return false;
+  if (/(neon|carbon|pro|opus|sonnet|ultra|orchestrator)/i.test(m)) return false;
+  return /(helium|hydrogen|flash[-_]?lite|flash)/i.test(m);
+}
+
+/**
+ * Detects whether a conversation is running in Orchestrator planner+executor mode.
+ */
+export function isOrchestratorModels(models = []) {
+  const list = Array.isArray(models) ? models.filter((m) => typeof m === 'string' && m.trim()) : [];
+  if (list.some((m) => /orchestrator/i.test(m))) return true;
+  let hasHighTier = false;
+  let hasLowTier = false;
+  for (const m of list) {
+    if (isLowTierModel(m)) {
+      hasLowTier = true;
+    } else {
+      hasHighTier = true;
+    }
+  }
+  return hasHighTier && hasLowTier;
+}
+
+/**
+ * Detects high-complexity prompts where a low-tier model is likely to rework or mis-delegate.
+ */
+export function isHeavyTaskPrompt(lastUserInput) {
+  const text = String(lastUserInput || '').trim();
+  if (!text || text.startsWith('# Session Handoff') || isHandoffOrCompactInput(text)) {
+    return false;
+  }
+  return /(架构设计|整体架构|系统设计|重构方案|跨模块|大重构|状态机|并发排查|竞态|死锁|安全审计|漏洞审计|迁移方案|拆解任务.{0,8}(?:派|worker|并行)|批量.{0,6}worker|多路.{0,6}worker|\b(?:architect(?:ure|ural)|cross-module|major refactor|state machine|concurrency|race condition|deadlock|security audit|migration plan|multi-worker|parallel workers?)\b)/i.test(
+    text
+  );
 }
 
 function buildBlockOutput(userMessage) {
@@ -422,6 +482,7 @@ export function evaluatePreInvocation({
   nowMs,
   explicitConfigKeys,
   currentModel = '',
+  recentModels = [],
 }) {
   const conversationId = String(payload?.conversationId || '').trim();
   if (!conversationId) return { output: {}, stateChanged: false };
@@ -441,12 +502,34 @@ export function evaluatePreInvocation({
     modelLockWarned: false,
   };
 
+  const seenModels = Array.isArray(conv.seenModels) ? [...conv.seenModels] : [];
+  const addSeenModel = (m) => {
+    const trimmed = String(m || '').trim();
+    if (!trimmed) return;
+    if (!seenModels.includes(trimmed)) {
+      seenModels.push(trimmed);
+      if (seenModels.length > 8) seenModels.shift();
+    }
+  };
+  if (conv.lastModel) addSeenModel(conv.lastModel);
+  for (const m of Array.isArray(recentModels) ? recentModels : []) addSeenModel(m);
   if (typeof currentModel === 'string' && currentModel.trim()) {
     conv.lastModel = currentModel.trim();
+    addSeenModel(conv.lastModel);
   }
+  conv.seenModels = seenModels;
+
   const handoffModel =
     String(conv.lastModel || '').trim() ||
     String(config.defaultHandoffModel || DEFAULTS.defaultHandoffModel).trim();
+  const activeModel = String(currentModel || conv.lastModel || '').trim();
+  const upgradeTarget = String(config.modelUpgradeTarget || DEFAULTS.modelUpgradeTarget).trim();
+  const isOrchestratorMode = isOrchestratorModels(seenModels);
+  const isOrchestratorExecutor = isOrchestratorMode && isLowTierModel(activeModel);
+  const isLowTier =
+    config.modelUpgradeGuardEnabled !== false &&
+    !isOrchestratorMode &&
+    isLowTierModel(activeModel);
 
   if (metrics && Number(metrics.promptTokens || 0) > 0) {
     conv.lastMetrics = {
@@ -494,7 +577,6 @@ export function evaluatePreInvocation({
 
   const overrideWindowSec = Number(config.blockOverrideWindowSec ?? DEFAULTS.blockOverrideWindowSec);
   const isWithinOverrideWindow =
-    invocationNum === 1 &&
     Number(conv.lastBlockedAtMs || 0) > 0 &&
     overrideWindowSec > 0 &&
     (nowMs - Number(conv.lastBlockedAtMs)) / 1000 <= overrideWindowSec;
@@ -504,6 +586,55 @@ export function evaluatePreInvocation({
   }
 
   const bypassBlock = isWithinOverrideWindow || isHandoffOrCompactInput(payload?.lastUserInput);
+
+  // 0. Low-tier model dynamic runaway gate (never fires in Orchestrator planner+executor mode)
+  // Soft warn at moderate step/token count; hard block only at high runaway thresholds.
+  const upgradeWarnInvocations = Number(config.modelUpgradeWarnInvocations ?? DEFAULTS.modelUpgradeWarnInvocations);
+  const upgradeMinTokens = Number(config.modelUpgradeMinTokens ?? DEFAULTS.modelUpgradeMinTokens);
+  const upgradeBlockInvocations = Number(
+    config.modelUpgradeBlockInvocations ?? DEFAULTS.modelUpgradeBlockInvocations
+  );
+  const upgradeBlockMinTokens = Number(
+    config.modelUpgradeBlockMinTokens ?? DEFAULTS.modelUpgradeBlockMinTokens
+  );
+  const isLowTierRunawayBlock =
+    isLowTier &&
+    (invocationNum >= upgradeBlockInvocations ||
+      (promptTokens >= upgradeBlockMinTokens && invocationNum >= 8));
+
+  if (!bypassBlock && isLowTierRunawayBlock && !conv.modelUpgradeBlocked) {
+    conv.modelUpgradeBlocked = true;
+    conv.modelUpgradeWarned = true;
+    conv.lastBlockedAtMs = nowMs;
+    conv.lastActiveAtMs = nowMs;
+    state.conversations[conversationId] = conv;
+    const reasonLabel =
+      invocationNum >= upgradeBlockInvocations
+        ? `当前第 ${invocationNum} 步仍在密集调工具`
+        : `上下文已达 ${usageLabel} 且已连续调用 ${invocationNum} 步`;
+    return {
+      output: buildBlockOutput(
+        `🛑 [cache-guard 升档拦截] 检测到低阶主脑 \`${activeModel}\` 正在硬扛高消耗任务（${reasonLabel}），继续盲目试错容易打转或拆错单。\n建议操作（二选一）：\n1. **新开会话升档到 \`${upgradeTarget}\`（推荐，不打穿当前缓存）**：打开本地终端提取零 Token 摘要，粘贴到选择 \`${upgradeTarget}\` 的新会话：\n   \`${formatHandoffCommand(conversationId)}\`\n2. **强行继续**：${overrideWindowSec} 秒内再发一次即可放行（本会话不再重复拦截升档）。`
+      ),
+      stateChanged: true,
+    };
+  }
+
+  const isLowTierRunawayWarn =
+    isLowTier &&
+    (invocationNum >= upgradeWarnInvocations ||
+      (promptTokens >= upgradeMinTokens && invocationNum >= 4));
+
+  if (isLowTierRunawayWarn && !conv.modelUpgradeWarned && !conv.modelUpgradeBlocked) {
+    conv.modelUpgradeWarned = true;
+    const reasonLabel =
+      invocationNum >= upgradeWarnInvocations
+        ? `当前第 ${invocationNum} 步仍在调工具`
+        : `上下文已达 ${usageLabel} 且已连续调用 ${invocationNum} 步`;
+    alerts.push(
+      `🧠 **主脑升档提示（\`${activeModel}\`）**：检测到 ${reasonLabel}（非阻断提醒）。若感觉在打转或任务偏复杂，建议新开会话升档到 \`${upgradeTarget}\`：\n\`${formatHandoffCommand(conversationId)}\``
+    );
+  }
 
   // Compute context tier upfront so pre-emptive gates and alerts share one source of truth.
   const contextTier = computeContextTier(activeMetrics, config);
@@ -522,6 +653,7 @@ export function evaluatePreInvocation({
 
     if (
       !bypassBlock &&
+      !isOrchestratorExecutor &&
       config.coldCompactBlockEnabled !== false &&
       activeMetrics &&
       idleSec >= coldCompactBlockIdleSec &&
@@ -555,9 +687,11 @@ export function evaluatePreInvocation({
     (cacheDropBlockMinTokens > 0 && promptTokens >= cacheDropBlockMinTokens) ||
     usedPct >= config.contextWarnPct;
 
+  // Skip cache-drop hard blocks in Orchestrator mode because planner/executor alternation naturally drops cache hit.
   if (
     invocationNum === 1 &&
     !bypassBlock &&
+    !isOrchestratorMode &&
     config.cacheDropBlockEnabled !== false &&
     activeMetrics &&
     hasValidCacheHit &&
@@ -578,10 +712,11 @@ export function evaluatePreInvocation({
     };
   }
 
-  // 1c. Pre-emptive gate: danger-tier high context (once per conversation, zero model tokens)
+  // 1c. Pre-emptive gate: danger-tier high context (once per conversation; never interrupt Orchestrator executor)
   if (
     invocationNum === 1 &&
     !bypassBlock &&
+    !isOrchestratorExecutor &&
     config.dangerContextBlockEnabled !== false &&
     activeMetrics &&
     contextTier >= 2 &&
@@ -602,6 +737,21 @@ export function evaluatePreInvocation({
 
   const cacheIsCold =
     idleSec >= coldCompactBlockIdleSec || (hasValidCacheHit && cacheHitPct < config.cacheHitLowPct);
+
+  // 0b. Early-turn heavy-task upgrade hint (gentle one-time prompt for standalone low-tier models)
+  const upgradeMaxTurn = Number(config.modelUpgradeMaxTurn ?? DEFAULTS.modelUpgradeMaxTurn);
+  if (
+    invocationNum === 1 &&
+    isLowTier &&
+    !conv.modelUpgradeHinted &&
+    conv.turnCount <= upgradeMaxTurn &&
+    isHeavyTaskPrompt(payload?.lastUserInput)
+  ) {
+    conv.modelUpgradeHinted = true;
+    alerts.push(
+      `🧠 **主脑升档提示（\`${activeModel}\`）**：检测到高复杂度任务（架构/大重构/并发/安全审计/多路派单），建议先切到 \`${upgradeTarget}\` 开新会话规划或拆单，避免低阶模型拆错导致下游返工。`
+    );
+  }
 
   // 2. Context bloat threshold check (tiered + anti-spam across turns)
   let contextAlertAdded = false;
@@ -887,7 +1037,8 @@ function main() {
       config.maxSnapshotAgeMs,
       nowMs
     );
-    const currentModel = detectConversationModel(conversationId, payload?.transcriptPath);
+    const recentModels = detectConversationModels(conversationId, payload?.transcriptPath);
+    const currentModel = recentModels.length > 0 ? recentModels[recentModels.length - 1] : '';
     const { output, stateChanged } = evaluatePreInvocation({
       payload,
       state,
@@ -896,6 +1047,7 @@ function main() {
       nowMs,
       explicitConfigKeys,
       currentModel,
+      recentModels,
     });
     if (stateChanged) {
       writeJsonAtomic(statePath, state);
