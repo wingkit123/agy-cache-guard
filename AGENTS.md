@@ -17,3 +17,4 @@
 - Threshold changes must update `DEFAULTS`/preset, tests, `mode.mjs` descriptions, and both READMEs together.
 - Explicit `config.json` keys override presets; preserve this precedence.
 - Zero runtime dependencies; Node built-ins only.
+- Ship completed changes end-to-end in one pass: sync `README.md` + `README.zh-CN.md` when behavior/thresholds change, run `sync-local.ps1` (tests + local plugin sync + runtime verify), commit locally, and `git push` to `origin/main` without stopping to ask.
